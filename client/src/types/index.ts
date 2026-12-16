@@ -1,0 +1,56 @@
+export type StepStatus = 'pending' | 'running' | 'completed' | 'warning' | 'failed';
+
+export type StepId = 'load' | 'expand' | 'images' | 'prepare';
+
+export interface StepState {
+  id: StepId;
+  label: string;
+  status: StepStatus;
+  message?: string;
+}
+
+export interface ProgressEvent {
+  step?: StepId;
+  status?: StepStatus;
+  message?: string;
+  finalUrl?: string;
+  authRequired?: boolean;
+  loginUrl?: string;
+  captureReady?: boolean;
+  error?: string;
+}
+
+export interface ScreenshotMeta {
+  captureId: string;
+  screenshotUrl: string;
+  width: number;
+  height: number;
+  capturedAt: string;
+  finalUrl: string;
+  sourceUrl: string;
+  warnings: string[];
+}
+
+export interface CaptureStatus {
+  captureId: string;
+  status: 'idle' | 'preparing' | 'ready' | 'capturing' | 'refreshing' | 'completed' | 'failed' | 'auth_required';
+  sourceUrl: string;
+  finalUrl?: string;
+  authRequired: boolean;
+  loginAvailable: boolean;
+  warnings: string[];
+  error?: string;
+  screenshot?: ScreenshotMeta;
+  steps: StepState[];
+}
+
+export interface ChromeCaptureResult {
+  tabId: number;
+  dataUrl: string;
+  width: number;
+  height: number;
+  sourceUrl: string;
+  finalUrl: string;
+  capturedAt: string;
+  warnings: string[];
+}

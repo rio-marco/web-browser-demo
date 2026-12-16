@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "Website Screenshot Capture",
+  "version": "1.0.0",
+  "description": "Capture full-page screenshots from an existing Chrome tab.",
+  "minimum_chrome_version": "125",
+  "permissions": [
+    "debugger",
+    "scripting",
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "src/background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://localhost:5173/*",
+        "http://127.0.0.1:5173/*",
+        "http://192.168.0.131:5173/*"
+      ],
+      "js": [
+        "src/bridge.js"
+      ],
+      "run_at": "document_start"
+    }
+  ]
+}
