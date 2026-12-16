@@ -2,6 +2,7 @@ import { cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
+import { recordCaptureAttempt } from './services/captureHistory';
 
 const {
   captureChromeUrlMock,
@@ -121,6 +122,17 @@ describe('Chrome screenshot capture UI', () => {
     await user.click(screen.getByRole('button', { name: 'Delete mail.google.com from history' }));
 
     expect(screen.getByText('No capture history yet')).toBeInTheDocument();
+  });
+
+  it('reloads history from localStorage without starting a screenshot capture', async () => {
+    render(<App />);
+    recordCaptureAttempt('https://refreshed.example', '2026-02-01T10:00:00.000Z');
+
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Refresh history' }));
+
+    expect(screen.getByText('refreshed.example')).toBeInTheDocument();
+    expect(captureChromeUrlMock).not.toHaveBeenCalled();
+    expect(refreshChromeTabMock).not.toHaveBeenCalled();
   });
 
   it('asks for confirmation before clearing all history', async () => {

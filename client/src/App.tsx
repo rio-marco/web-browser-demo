@@ -6,6 +6,7 @@ import { captureChromeUrl, refreshChromeTab } from './services/api';
 import {
   clearCaptureHistory,
   deleteCaptureHistoryEntry,
+  getCaptureHistory,
   loadCaptureHistory,
   recordCaptureAttempt,
   updateCaptureHistoryStatus,
@@ -29,7 +30,7 @@ function toScreenshotMeta(result: ChromeCaptureResult): ScreenshotMeta {
 }
 
 export default function App() {
-  const [url, setUrl] = useState('https://example.com');
+  const [url, setUrl] = useState('');
   const [phase, setPhase] = useState<CapturePhase>('idle');
   const [screenshot, setScreenshot] = useState<ScreenshotMeta | null>(null);
   const [screenshotTabId, setScreenshotTabId] = useState<number | null>(null);
@@ -111,6 +112,14 @@ export default function App() {
       setHistory(clearCaptureHistory());
     } catch (historyError: unknown) {
       setError(historyError instanceof Error ? `Could not clear capture history: ${historyError.message}` : 'Could not clear capture history.');
+    }
+  };
+
+  const handleRefreshHistory = () => {
+    try {
+      setHistory(getCaptureHistory());
+    } catch (historyError: unknown) {
+      setError(historyError instanceof Error ? `Could not refresh capture history: ${historyError.message}` : 'Could not refresh capture history.');
     }
   };
 
@@ -225,6 +234,7 @@ export default function App() {
           onUseUrl={setUrl}
           onDelete={handleDeleteHistoryEntry}
           onClear={handleClearHistory}
+          onRefresh={handleRefreshHistory}
         />
 
         <footer className="mt-8 text-xs text-gray-400">

@@ -1,4 +1,4 @@
-import { Clock3, Trash2 } from 'lucide-react';
+import { Clock3, RefreshCw, Trash2 } from 'lucide-react';
 import type { CaptureHistoryEntry } from '../types';
 
 interface CaptureHistoryProps {
@@ -6,6 +6,7 @@ interface CaptureHistoryProps {
   onUseUrl: (url: string) => void;
   onDelete: (url: string) => void;
   onClear: () => void;
+  onRefresh: () => void;
 }
 
 function formatAttemptedAt(timestamp: string): string {
@@ -15,7 +16,7 @@ function formatAttemptedAt(timestamp: string): string {
   }).format(new Date(timestamp));
 }
 
-export function CaptureHistory({ entries, onUseUrl, onDelete, onClear }: CaptureHistoryProps) {
+export function CaptureHistory({ entries, onUseUrl, onDelete, onClear, onRefresh }: CaptureHistoryProps) {
   return (
     <section className="mt-6 overflow-hidden rounded-xl border border-gray-200 bg-white shadow-card" aria-labelledby="history-heading">
       <div className="flex flex-col gap-3 border-b border-gray-100 px-5 py-4 sm:flex-row sm:items-center sm:justify-between md:px-6">
@@ -23,15 +24,25 @@ export function CaptureHistory({ entries, onUseUrl, onDelete, onClear }: Capture
           <h2 id="history-heading" className="text-base font-semibold text-gray-900">Capture History</h2>
           <p className="mt-0.5 text-sm text-gray-500">Recent URLs submitted for screenshot capture.</p>
         </div>
-        <button
-          type="button"
-          onClick={onClear}
-          disabled={entries.length === 0}
-          className="inline-flex items-center gap-2 self-start rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 sm:self-auto"
-        >
-          <Trash2 size={15} />
-          Clear history
-        </button>
+        <div className="flex items-center gap-2 self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={onRefresh}
+            className="inline-flex items-center gap-2 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
+          >
+            <RefreshCw size={15} />
+            Refresh history
+          </button>
+          <button
+            type="button"
+            onClick={onClear}
+            disabled={entries.length === 0}
+            className="inline-flex items-center gap-2 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Trash2 size={15} />
+            Clear history
+          </button>
+        </div>
       </div>
 
       {entries.length === 0 ? (
