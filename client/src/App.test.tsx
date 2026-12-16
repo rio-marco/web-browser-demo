@@ -42,6 +42,7 @@ const screenshotResult = {
 };
 
 beforeEach(() => {
+  localStorage.clear();
   captureChromeUrlMock.mockReset().mockResolvedValue(screenshotResult);
   refreshChromeTabMock.mockReset().mockResolvedValue(screenshotResult);
   prepareCaptureMock.mockReset();
@@ -85,7 +86,58 @@ describe('Chrome screenshot capture UI', () => {
     expect(await screen.findByText('Screenshot updated from the currently loaded page.')).toBeInTheDocument();
     expect(refreshChromeTabMock).toHaveBeenCalledWith(17);
     expect(captureChromeUrlMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('1 attempt')).toBeInTheDocument();
     expect(prepareCaptureMock).not.toHaveBeenCalled();
+  });
+
+  it('lets a history item populate the URL input without starting a capture', async () => {
+    const user = userEvent.setup();
+    const { unmount } = render(<App />);
+    await user.clear(screen.getByLabelText('Website URL'));
+    await user.type(screen.getByLabelText('Website URL'), gmailUrl);
+    await user.click(screen.getByRole('button', { name: 'Capture Screenshot' }));
+    await screen.findByText('Screenshot captured from the matching existing Chrome tab.');
+    unmount();
+
+    render(<App />);
+    await user.clear(screen.getByLabelText('Website URL'));
+    await user.click(screen.getByRole('button', { name: 'Use URL' }));
+
+    expect(screen.getByLabelText('Website URL')).toHaveValue(gmailUrl);
+    expect(captureChromeUrlMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps history after remounting and deletes an individual item', async () => {
+    const user = userEvent.setup();
+    const { unmount } = render(<App />);
+    await user.clear(screen.getByLabelText('Website URL'));
+    await user.type(screen.getByLabelText('Website URL'), gmailUrl);
+    await user.click(screen.getByRole('button', { name: 'Capture Screenshot' }));
+    await screen.findByText('Screenshot captured from the matching existing Chrome tab.');
+    unmount();
+
+    render(<App />);
+    expect(screen.getByText(gmailUrl)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Delete mail.google.com from history' }));
+
+    expect(screen.getByText('No capture history yet')).toBeInTheDocument();
+  });
+
+  it('asks for confirmation before clearing all history', async () => {
+    const user = userEvent.setup();
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    render(<App />);
+    await user.click(screen.getByRole('button', { name: 'Capture Screenshot' }));
+    await screen.findByText('Screenshot captured from the matching existing Chrome tab.');
+
+    await user.click(screen.getByRole('button', { name: 'Clear history' }));
+    expect(confirm).toHaveBeenCalled();
+    expect(screen.getByText('example.com')).toBeInTheDocument();
+
+    confirm.mockReturnValue(true);
+    await user.click(screen.getByRole('button', { name: 'Clear history' }));
+    expect(screen.getByText('No capture history yet')).toBeInTheDocument();
+    confirm.mockRestore();
   });
 
   it('preserves the previous screenshot and reports an error when refresh fails', async () => {
@@ -111,6 +163,7 @@ describe('Chrome screenshot capture UI', () => {
     await user.click(screen.getByRole('button', { name: 'Capture Screenshot' }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Gmail is signed out in the existing Chrome tab.');
+    expect(screen.getByText('Failed')).toBeInTheDocument();
     expect(openLoginMock).not.toHaveBeenCalled();
   });
 

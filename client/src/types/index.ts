@@ -54,3 +54,13 @@ export interface ChromeCaptureResult {
   capturedAt: string;
   warnings: string[];
 }
+
+export type CaptureHistoryStatus = 'pending' | 'success' | 'failed';
+
+export interface CaptureHistoryEntry {
+  url: string;
+  hostname: string;
+  lastAttemptedAt: string;
+  status: CaptureHistoryStatus;
+  captureCount: number;
+}

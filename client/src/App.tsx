@@ -1,7 +1,15 @@
 import { useState, type FormEvent } from 'react';
 import { AlertTriangle, Camera, Globe, Loader2, RefreshCw } from 'lucide-react';
+import { CaptureHistory } from './components/CaptureHistory';
 import { ScreenshotPreview } from './components/ScreenshotPreview';
 import { captureChromeUrl, refreshChromeTab } from './services/api';
+import {
+  clearCaptureHistory,
+  deleteCaptureHistoryEntry,
+  loadCaptureHistory,
+  recordCaptureAttempt,
+  updateCaptureHistoryStatus,
+} from './services/captureHistory';
 import type { ChromeCaptureResult, ScreenshotMeta } from './types';
 import { validateHttpUrl } from './utils/url';
 
@@ -27,6 +35,7 @@ export default function App() {
   const [screenshotTabId, setScreenshotTabId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [history, setHistory] = useState(loadCaptureHistory);
   const isBusy = phase === 'capturing' || phase === 'refreshing';
 
   const handleCapture = async (event: FormEvent<HTMLFormElement>) => {
@@ -41,16 +50,34 @@ export default function App() {
     setUrl(validated.value);
     setError(null);
     setNotice(null);
+    try {
+      setHistory(recordCaptureAttempt(validated.value));
+    } catch (historyError: unknown) {
+      setError(historyError instanceof Error ? `Could not save capture history: ${historyError.message}` : 'Could not save capture history.');
+      return;
+    }
     setPhase('capturing');
     try {
       const result = await captureChromeUrl(validated.value);
       setScreenshot(toScreenshotMeta(result));
       setScreenshotTabId(result.tabId);
       setPhase('result');
-      setNotice('Screenshot captured from the matching existing Chrome tab.');
+      try {
+        setHistory(updateCaptureHistoryStatus(validated.value, 'success'));
+        setNotice('Screenshot captured from the matching existing Chrome tab.');
+      } catch (historyError: unknown) {
+        setError(historyError instanceof Error ? `Screenshot captured, but history could not be updated: ${historyError.message}` : 'Screenshot captured, but history could not be updated.');
+      }
     } catch (captureError: unknown) {
       setPhase(screenshot ? 'result' : 'failed');
-      setError(captureError instanceof Error ? captureError.message : 'Chrome tab capture failed.');
+      const captureMessage = captureError instanceof Error ? captureError.message : 'Chrome tab capture failed.';
+      try {
+        setHistory(updateCaptureHistoryStatus(validated.value, 'failed'));
+        setError(captureMessage);
+      } catch (historyError: unknown) {
+        const historyMessage = historyError instanceof Error ? historyError.message : 'Capture history could not be updated.';
+        setError(`${captureMessage} History update failed: ${historyMessage}`);
+      }
     }
   };
 
@@ -67,6 +94,23 @@ export default function App() {
     } catch (refreshError: unknown) {
       setPhase('result');
       setError(refreshError instanceof Error ? refreshError.message : 'Screenshot refresh failed.');
+    }
+  };
+
+  const handleDeleteHistoryEntry = (historyUrl: string) => {
+    try {
+      setHistory(deleteCaptureHistoryEntry(historyUrl));
+    } catch (historyError: unknown) {
+      setError(historyError instanceof Error ? `Could not delete history entry: ${historyError.message}` : 'Could not delete history entry.');
+    }
+  };
+
+  const handleClearHistory = () => {
+    if (!window.confirm('Clear all capture history? This cannot be undone.')) return;
+    try {
+      setHistory(clearCaptureHistory());
+    } catch (historyError: unknown) {
+      setError(historyError instanceof Error ? `Could not clear capture history: ${historyError.message}` : 'Could not clear capture history.');
     }
   };
 
@@ -175,6 +219,13 @@ export default function App() {
             )}
           </div>
         </div>
+
+        <CaptureHistory
+          entries={history}
+          onUseUrl={setUrl}
+          onDelete={handleDeleteHistoryEntry}
+          onClear={handleClearHistory}
+        />
 
         <footer className="mt-8 text-xs text-gray-400">
           Screenshots are captured from the existing Chrome tab using the Chrome DevTools Protocol. Use only on pages you are authorized to access.

@@ -14,7 +14,8 @@ A functional local demo that captures full-page PNG screenshots from an existing
 2. Captures that existing tab using the Chrome DevTools Protocol, including safe expansion, lazy-image loading, layout stabilization, and a full-page clip.
 3. Refreshes by capturing the latest content in the same tab without reloading or navigating it.
 4. Detects Gmail sign-in state from the actual Gmail tab. When Gmail is signed out, it asks the user to sign in there and does not open a login page.
-5. Keeps the Playwright URL preparation workflow in the backend for internal/optional use:
+5. Keeps a local capture history of submitted URLs, attempt time/count, and outcome in browser localStorage. It does not store screenshots or page/authentication data, and removes credential/token URL components before saving.
+6. Keeps the Playwright URL preparation workflow in the backend for internal/optional use:
    - Wait for webpage loading
    - Expand collapsible sections (safe/limited heuristics)
    - Load lazy images by scrolling through the page
@@ -101,6 +102,7 @@ These endpoints remain available for backend use and tests. The React URL form d
 ## Gmail and authentication
 - Gmail authentication is detected in the actual matching `mail.google.com` tab. An authenticated Gmail tab is captured in place. If it is signed out, sign in manually in that same Chrome tab and retry; the extension will not open another Google login page.
 - Chrome cookies are never copied or passed to the backend. The extension reads the current page through Chrome's tab APIs and CDP.
+- Capture history is stored locally in the app browser and contains only the URL, hostname, last attempt time, status, and attempt count.
 - The internal Playwright implementation uses its own persistent Chromium profile and cannot see the login in regular Chrome. It is not called by the URL form and is never a substitute for Chrome capture.
 - The app never asks for or stores website passwords.
 
