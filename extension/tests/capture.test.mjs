@@ -27,6 +27,7 @@ const state = {
   layoutMetrics: {
     cssContentSize: { width: 1280, height: 2600 },
     cssVisualViewport: { clientWidth: 1280, clientHeight: 900 },
+    deviceScaleFactor: 1,
   },
   windowState: {
     url: gmailUrl,
@@ -65,6 +66,20 @@ const state = {
     hangScreenshotOnTile: 0,
     navigateDuringScreenshotTo: undefined,
     changeHeightDuringScreenshotOnTile: 0,
+    changeWidthDuringScreenshotOnTile: 0,
+    changeViewportDuringScreenshotOnTile: 0,
+    changeViewportDuringScreenshotOnTiles: [],
+    changeDeviceScaleFactorDuringScreenshotOnTile: 0,
+    scrollMismatchOnTile: 0,
+    bitmapSizeMismatchOnTile: 0,
+    failCreateImageBitmap: false,
+    failConvertToBlob: false,
+    screenshotCommandMeta: [],
+    layoutMetricsSnapshots: [],
+    stitchedDraws: [],
+    hangScreenshotResolvers: [],
+    rejectScreenshotOnTile: 0,
+    rejectScreenshotError: undefined,
   },
 };
 
@@ -91,6 +106,8 @@ class MockOffscreenCanvas {
   constructor(width, height) { this.width = width; this.height = height; this.ctx = new MockCanvasContext(this); }
   getContext(type) { return type === '2d' ? this.ctx : null; }
   async convertToBlob() {
+    if (state.calls.failConvertToBlob) throw new Error('convertToBlob failed');
+    state.calls.stitchedDraws.push(structuredClone(this.ctx.draws));
     // Encode draw metadata for assertions while still producing a PNG-like blob.
     const payload = JSON.stringify({ width: this.width, height: this.height, draws: this.ctx.draws });
     return new Blob([`PNG:${payload}`], { type: 'image/png' });
@@ -99,6 +116,7 @@ class MockOffscreenCanvas {
 
 globalThis.OffscreenCanvas = MockOffscreenCanvas;
 globalThis.createImageBitmap = async (blob) => {
+  if (state.calls.failCreateImageBitmap) throw new Error('bitmap decode failed');
   // Tile blobs are created from base64 PNG bytes in implementation; tests encode size via special markers.
   const text = await blob.text().catch(() => '');
   const marker = text.match(/^TILE:(\d+)x(\d+)$/);
@@ -181,6 +199,27 @@ const chromeMock = {
         const maxY = Math.max(0, (state.windowState.pageHeight || 0) - (state.windowState.viewportHeight || 0));
         state.windowState.scrollY = Math.min(requestedY, maxY);
         state.windowState.scrollX = 0;
+        const tileIndex = state.calls.scrollCalls.length;
+        if (state.calls.changeHeightDuringScreenshotOnTile && tileIndex === state.calls.changeHeightDuringScreenshotOnTile) {
+          state.windowState.pageHeight += 500;
+          state.layoutMetrics.cssContentSize.height += 500;
+        }
+        if (state.calls.changeWidthDuringScreenshotOnTile && tileIndex === state.calls.changeWidthDuringScreenshotOnTile) {
+          state.windowState.pageWidth += 120;
+          state.layoutMetrics.cssContentSize.width += 120;
+        }
+        if ((state.calls.changeViewportDuringScreenshotOnTile && tileIndex === state.calls.changeViewportDuringScreenshotOnTile)
+          || state.calls.changeViewportDuringScreenshotOnTiles.includes(tileIndex)) {
+          state.windowState.viewportHeight = Math.max(200, state.windowState.viewportHeight - 100);
+          state.layoutMetrics.cssVisualViewport.clientHeight = state.windowState.viewportHeight;
+        }
+        if (state.calls.changeDeviceScaleFactorDuringScreenshotOnTile === tileIndex) {
+          state.windowState.devicePixelRatio = 2;
+          state.layoutMetrics.deviceScaleFactor = 2;
+        }
+        if (state.calls.scrollMismatchOnTile && tileIndex === state.calls.scrollMismatchOnTile) {
+          state.windowState.scrollY = Math.max(0, state.windowState.scrollY - 40);
+        }
         return [{ result: structuredClone({ ...state.windowState, requestedY, moved: true }) }];
       }
       if (src.includes('scrollTo') && src.includes('original')) {
@@ -199,13 +238,30 @@ const chromeMock = {
       state.calls.attachedTabs.push(tabId);
     },
     sendCommand: async ({ tabId }, method, params) => {
-      if (method === 'Page.getLayoutMetrics') return structuredClone(state.layoutMetrics);
+      if (method === 'Page.getLayoutMetrics') {
+        state.calls.layoutMetricsSnapshots.push(structuredClone(state.layoutMetrics));
+        return structuredClone(state.layoutMetrics);
+      }
       if (method === 'Page.captureScreenshot') {
         state.calls.callSequence.push('screenshot');
         const tileIndex = state.calls.screenshotArgs.length + 1;
         state.calls.screenshotArgs.push(structuredClone(params));
+        state.calls.screenshotCommandMeta.push({
+          tabId,
+          tileIndex,
+          params: structuredClone(params),
+          viewportWidth: state.windowState.viewportWidth,
+          viewportHeight: state.windowState.viewportHeight,
+          devicePixelRatio: state.windowState.devicePixelRatio,
+        });
         if (state.calls.hangScreenshot || (state.calls.hangScreenshotOnTile && tileIndex === state.calls.hangScreenshotOnTile)) {
-          return new Promise(() => {});
+          return new Promise((resolve, reject) => {
+            state.calls.hangScreenshotResolvers.push({ resolve, reject, tileIndex });
+          });
+        }
+        if (state.calls.rejectScreenshotOnTile && tileIndex === state.calls.rejectScreenshotOnTile) {
+          const err = state.calls.rejectScreenshotError instanceof Error ? state.calls.rejectScreenshotError : new Error('CDP screenshot rejected.');
+          throw err;
         }
         if (state.calls.failScreenshot || (state.calls.failScreenshotOnTile && tileIndex === state.calls.failScreenshotOnTile)) {
           throw new Error('CDP screenshot failed.');
@@ -216,14 +272,14 @@ const chromeMock = {
           state.page.url = state.calls.navigateDuringScreenshotTo;
           state.windowState.url = state.calls.navigateDuringScreenshotTo;
         }
-        if (state.calls.changeHeightDuringScreenshotOnTile && tileIndex === state.calls.changeHeightDuringScreenshotOnTile) {
-          state.windowState.pageHeight += 500;
-          state.layoutMetrics.cssContentSize.height += 500;
-        }
         state.calls.screenshotTabs.push(tabId);
         const dpr = state.windowState.devicePixelRatio || 1;
-        const width = Math.round((state.windowState.viewportWidth || 0) * dpr);
-        const height = Math.round((state.windowState.viewportHeight || 0) * dpr);
+        let width = Math.round((state.windowState.viewportWidth || 0) * dpr);
+        let height = Math.round((state.windowState.viewportHeight || 0) * dpr);
+        if (state.calls.bitmapSizeMismatchOnTile && tileIndex === state.calls.bitmapSizeMismatchOnTile) {
+          width -= 2;
+          height -= 3;
+        }
         const marker = `TILE:${width}x${height}`;
         return { data: Buffer.from(marker).toString('base64') };
       }
@@ -250,10 +306,12 @@ let handleMessage;
 let executeCentralCaptureJob;
 let handleBridgeMessage;
 let connectCentralBridge;
+let __getPendingScreenshotCommandForTest;
+let __clearPendingScreenshotCommandsForTest;
 
 before(async () => {
   globalThis.chrome = chromeMock;
-  ({ handleMessage, executeCentralCaptureJob, handleBridgeMessage, connectCentralBridge } = await import('../src/background.js?capture-test'));
+  ({ handleMessage, executeCentralCaptureJob, handleBridgeMessage, connectCentralBridge, __getPendingScreenshotCommandForTest, __clearPendingScreenshotCommandsForTest } = await import('../src/background.js?capture-test'));
 });
 
 after(() => {
@@ -261,6 +319,7 @@ after(() => {
 });
 
 beforeEach(() => {
+  __clearPendingScreenshotCommandsForTest?.();
   state.tabs = [gmailTab, { id: 2, url: 'http://localhost:5173/', title: 'Screenshot app' }];
   gmailTab.url = gmailUrl;
   gmailTab.status = 'complete';
@@ -314,6 +373,20 @@ beforeEach(() => {
   state.calls.hangScreenshotOnTile = 0;
   state.calls.navigateDuringScreenshotTo = undefined;
   state.calls.changeHeightDuringScreenshotOnTile = 0;
+  state.calls.changeWidthDuringScreenshotOnTile = 0;
+  state.calls.changeViewportDuringScreenshotOnTile = 0;
+  state.calls.changeViewportDuringScreenshotOnTiles = [];
+  state.calls.changeDeviceScaleFactorDuringScreenshotOnTile = 0;
+  state.calls.scrollMismatchOnTile = 0;
+  state.calls.bitmapSizeMismatchOnTile = 0;
+  state.calls.failCreateImageBitmap = false;
+  state.calls.failConvertToBlob = false;
+  state.calls.screenshotCommandMeta.length = 0;
+  state.calls.layoutMetricsSnapshots.length = 0;
+  state.calls.stitchedDraws.length = 0;
+  state.calls.hangScreenshotResolvers.length = 0;
+  state.calls.rejectScreenshotOnTile = 0;
+  state.calls.rejectScreenshotError = undefined;
 });
 
 function expectCaptureSucceeded(messages) {
@@ -565,6 +638,63 @@ describe('existing Chrome tab capture', () => {
       assert.deepEqual(state.calls.restoreCalls, [{ scrollX: 0, scrollY: 120 }]);
     });
 
+    it('keeps a timed-out screenshot command tracked until it settles and blocks another command', async () => {
+      state.calls.hangScreenshot = true;
+      const firstMessages = [];
+      await executeCentralCaptureJob(
+        { jobId: 'pending-screenshot', captureRequestId: 'pending-screenshot', timeoutMs: 4000, url: gmailUrl },
+        (message) => firstMessages.push(message),
+      );
+
+      assert.equal(firstMessages.find((message) => message.type === 'JOB_RESULT').error.code, 'SCREENSHOT_CAPTURE_TIMEOUT');
+      assert.equal(__getPendingScreenshotCommandForTest(gmailTab.id)?.captureRequestId, 'pending-screenshot');
+
+      state.calls.hangScreenshot = false;
+      const secondMessages = [];
+      await executeCentralCaptureJob(
+        { jobId: 'blocked-screenshot', captureRequestId: 'blocked-screenshot', timeoutMs: 4000, url: gmailUrl },
+        (message) => secondMessages.push(message),
+      );
+
+      assert.equal(secondMessages.find((message) => message.type === 'JOB_RESULT').error.code, 'SCREENSHOT_CAPTURE_FAILED');
+      assert.equal(state.calls.screenshotArgs.length, 1);
+      assert.equal(__getPendingScreenshotCommandForTest(gmailTab.id)?.captureRequestId, 'pending-screenshot');
+
+      state.calls.hangScreenshotResolvers[0].resolve({ data: '' });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(__getPendingScreenshotCommandForTest(gmailTab.id), undefined);
+    });
+
+    it('does not let an older screenshot command clear a newer pending command', async () => {
+      state.calls.hangScreenshot = true;
+      const firstMessages = [];
+      await executeCentralCaptureJob(
+        { jobId: 'older-screenshot', captureRequestId: 'older-screenshot', timeoutMs: 4000, url: gmailUrl },
+        (message) => firstMessages.push(message),
+      );
+
+      assert.equal(firstMessages.find((message) => message.type === 'JOB_RESULT').error.code, 'SCREENSHOT_CAPTURE_TIMEOUT');
+      assert.equal(__getPendingScreenshotCommandForTest(gmailTab.id)?.captureRequestId, 'older-screenshot');
+
+      __clearPendingScreenshotCommandsForTest();
+      const secondMessages = [];
+      await executeCentralCaptureJob(
+        { jobId: 'newer-screenshot', captureRequestId: 'newer-screenshot', timeoutMs: 4000, url: gmailUrl },
+        (message) => secondMessages.push(message),
+      );
+
+      assert.equal(secondMessages.find((message) => message.type === 'JOB_RESULT').error.code, 'SCREENSHOT_CAPTURE_TIMEOUT');
+      assert.equal(__getPendingScreenshotCommandForTest(gmailTab.id)?.captureRequestId, 'newer-screenshot');
+
+      state.calls.hangScreenshotResolvers[0].resolve({ data: '' });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(__getPendingScreenshotCommandForTest(gmailTab.id)?.captureRequestId, 'newer-screenshot');
+
+      state.calls.hangScreenshotResolvers[1].resolve({ data: '' });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(__getPendingScreenshotCommandForTest(gmailTab.id), undefined);
+    });
+
     it('captures a small page as a single full-page viewport capture and restores scroll', async () => {
       state.layoutMetrics = {
         cssContentSize: { width: 1200, height: 800 },
@@ -650,6 +780,13 @@ describe('existing Chrome tab capture', () => {
         cssContentSize: { width: 1280, height: 50000 },
         cssVisualViewport: { clientWidth: 1280, clientHeight: 900 },
       };
+      state.windowState = {
+        ...state.windowState,
+        viewportWidth: 1280,
+        viewportHeight: 900,
+        pageWidth: 1280,
+        pageHeight: 50000,
+      };
       const messages = [];
       await executeCentralCaptureJob({ jobId: 'oversized', url: gmailUrl }, (message) => messages.push(message));
       assert.equal(messages.find((message) => message.type === 'JOB_RESULT').error.code, 'SCREENSHOT_TOO_LARGE');
@@ -703,6 +840,7 @@ describe('existing Chrome tab capture', () => {
 
       assert.equal(messages.find((message) => message.type === 'JOB_RESULT').error.code, 'TARGET_MISMATCH');
       assert.deepEqual(state.calls.removedTabs, []);
+      assert.equal(state.calls.layoutMetricsSnapshots.length, 1);
     });
 
     it('does not capture if Gmail route changes during page preparation', async () => {
@@ -728,6 +866,143 @@ describe('existing Chrome tab capture', () => {
       assert.deepEqual(state.calls.screenshotTabs, []);
       assert.deepEqual(state.calls.updatedTabs, []);
       assert.deepEqual(state.calls.removedTabs, []);
+    });
+
+    it('tolerates slight CDP-vs-DOM dimension differences using DOM as authoritative size', async () => {
+      // CDP says 2598, DOM says 2600; should not fail and should capture full DOM height.
+      state.layoutMetrics = {
+        cssContentSize: { width: 1279, height: 2598 },
+        cssVisualViewport: { clientWidth: 1280, clientHeight: 900 },
+      };
+      state.windowState = {
+        ...state.windowState,
+        scrollY: 10,
+        viewportWidth: 1280,
+        viewportHeight: 900,
+        pageWidth: 1280,
+        pageHeight: 2600,
+        devicePixelRatio: 1,
+      };
+      const messages = [];
+      await executeCentralCaptureJob({ jobId: 'dim-tolerance', captureRequestId: 'dim-tolerance', url: gmailUrl }, (message) => messages.push(message));
+      const result = messages.find((message) => message.type === 'JOB_RESULT').result;
+      assert.ok(result);
+      assert.equal(result.width, 1280);
+      assert.equal(result.height, 2600);
+      assert.deepEqual(state.calls.restoreCalls, [{ scrollX: 0, scrollY: 10 }]);
+    });
+
+    it('re-measures page height and retries with a fresh tile set when it changes', async () => {
+      state.layoutMetrics = { cssContentSize: { width: 1280, height: 2600 }, cssVisualViewport: { clientWidth: 1280, clientHeight: 900 } };
+      state.windowState = { ...state.windowState, scrollY: 20, viewportWidth: 1280, viewportHeight: 900, pageWidth: 1280, pageHeight: 2600 };
+      state.calls.changeHeightDuringScreenshotOnTile = 2;
+      const messages = [];
+      await executeCentralCaptureJob({ jobId: 'height-change', captureRequestId: 'height-change', url: gmailUrl }, (message) => messages.push(message));
+      const out = messages.find((message) => message.type === 'JOB_RESULT');
+      assert.ok(out.result);
+      assert.equal(out.result.height, 3100);
+      assert.equal(state.calls.layoutMetricsSnapshots.length, 2);
+      assert.equal(state.calls.layoutMetricsSnapshots[1].cssContentSize.height, 3100);
+      assert.equal(state.calls.screenshotArgs.length, 5);
+      assert.equal(state.calls.stitchedDraws.length, 1);
+      assert.equal(state.calls.stitchedDraws[0].length, 4);
+      assert.deepEqual(state.calls.stitchedDraws[0].map((draw) => draw.y), [0, 900, 1800, 2200]);
+      assert.deepEqual(state.calls.detachedTabs, [gmailTab.id]);
+      assert.deepEqual(state.calls.restoreCalls, [{ scrollX: 0, scrollY: 20 }]);
+    });
+
+    it('re-measures page width and retries when it changes before the first tile', async () => {
+      state.layoutMetrics = { cssContentSize: { width: 1280, height: 2600 }, cssVisualViewport: { clientWidth: 1280, clientHeight: 900 } };
+      state.windowState = { ...state.windowState, scrollY: 0, viewportWidth: 1280, viewportHeight: 900, pageWidth: 1280, pageHeight: 2600 };
+      state.calls.changeWidthDuringScreenshotOnTile = 1;
+      const messages = [];
+      await executeCentralCaptureJob({ jobId: 'width-change', captureRequestId: 'width-change', url: gmailUrl }, (message) => messages.push(message));
+      const out = messages.find((message) => message.type === 'JOB_RESULT');
+      assert.ok(out.result);
+      assert.equal(out.result.width, 1400);
+      assert.equal(state.calls.layoutMetricsSnapshots.length, 2);
+      assert.deepEqual(state.calls.detachedTabs, [gmailTab.id]);
+    });
+
+    it('fails when scroll position does not reach requested position', async () => {
+      state.layoutMetrics = { cssContentSize: { width: 1280, height: 2600 }, cssVisualViewport: { clientWidth: 1280, clientHeight: 900 } };
+      state.windowState = { ...state.windowState, scrollY: 0, viewportWidth: 1280, viewportHeight: 900, pageWidth: 1280, pageHeight: 2600 };
+      state.calls.scrollMismatchOnTile = 2;
+      const messages = [];
+      await executeCentralCaptureJob({ jobId: 'scroll-mismatch', captureRequestId: 'scroll-mismatch', url: gmailUrl }, (message) => messages.push(message));
+      assert.equal(messages.find((message) => message.type === 'JOB_RESULT').error.code, 'SCREENSHOT_CAPTURE_FAILED');
+      assert.deepEqual(state.calls.detachedTabs, [gmailTab.id]);
+    });
+
+    it('re-measures viewport dimensions and discards tiles from the first attempt', async () => {
+      state.layoutMetrics = { cssContentSize: { width: 1280, height: 2600 }, cssVisualViewport: { clientWidth: 1280, clientHeight: 900 } };
+      state.windowState = { ...state.windowState, scrollY: 0, viewportWidth: 1280, viewportHeight: 900, pageWidth: 1280, pageHeight: 2600 };
+      state.calls.changeViewportDuringScreenshotOnTile = 2;
+      state.calls.changeDeviceScaleFactorDuringScreenshotOnTile = 2;
+      const messages = [];
+      await executeCentralCaptureJob({ jobId: 'viewport-change', captureRequestId: 'viewport-change', url: gmailUrl }, (message) => messages.push(message));
+      const out = messages.find((message) => message.type === 'JOB_RESULT');
+      assert.ok(out.result);
+      assert.equal(state.calls.layoutMetricsSnapshots.length, 2);
+      assert.equal(state.calls.layoutMetricsSnapshots[1].cssVisualViewport.clientHeight, 800);
+      assert.equal(state.calls.layoutMetricsSnapshots[1].deviceScaleFactor, 2);
+      assert.equal(state.calls.screenshotCommandMeta[0].viewportHeight, 900);
+      assert.ok(state.calls.screenshotCommandMeta.slice(1).every((meta) => meta.viewportHeight === 800 && meta.devicePixelRatio === 2));
+      assert.equal(state.calls.stitchedDraws.length, 1);
+      assert.equal(state.calls.stitchedDraws[0].length, 4);
+      assert.ok(state.calls.stitchedDraws[0].every((draw) => draw.bitmapWidth === 2560 && draw.bitmapHeight === 1600));
+      assert.deepEqual(state.calls.stitchedDraws[0].map((draw) => draw.y), [0, 800, 1600, 1800]);
+      assert.deepEqual(state.calls.detachedTabs, [gmailTab.id]);
+      assert.deepEqual(state.calls.restoreCalls, [{ scrollX: 0, scrollY: 0 }]);
+    });
+
+    it('fails cleanly without a second retry when dimensions change during the retry', async () => {
+      state.layoutMetrics = { cssContentSize: { width: 1280, height: 2600 }, cssVisualViewport: { clientWidth: 1280, clientHeight: 900 } };
+      state.windowState = { ...state.windowState, scrollY: 25, viewportWidth: 1280, viewportHeight: 900, pageWidth: 1280, pageHeight: 2600 };
+      state.calls.changeViewportDuringScreenshotOnTiles = [2, 4];
+      const messages = [];
+      await executeCentralCaptureJob({ jobId: 'viewport-change-twice', captureRequestId: 'viewport-change-twice', url: gmailUrl }, (message) => messages.push(message));
+      assert.equal(messages.find((message) => message.type === 'JOB_RESULT').error.code, 'SCREENSHOT_DIMENSIONS_CHANGED');
+      assert.equal(state.calls.layoutMetricsSnapshots.length, 2);
+      assert.equal(state.calls.screenshotArgs.length, 2);
+      assert.equal(state.calls.stitchedDraws.length, 0);
+      assert.deepEqual(state.calls.detachedTabs, [gmailTab.id]);
+      assert.deepEqual(state.calls.restoreCalls, [{ scrollX: 0, scrollY: 25 }]);
+    });
+
+    it('fails when screenshot bitmap dimensions do not match DPR expectations', async () => {
+      state.layoutMetrics = { cssContentSize: { width: 1280, height: 2600 }, cssVisualViewport: { clientWidth: 1280, clientHeight: 900 } };
+      state.windowState = { ...state.windowState, scrollY: 0, viewportWidth: 1280, viewportHeight: 900, pageWidth: 1280, pageHeight: 2600, devicePixelRatio: 2 };
+      state.calls.bitmapSizeMismatchOnTile = 1;
+      const messages = [];
+      await executeCentralCaptureJob({ jobId: 'bitmap-mismatch', captureRequestId: 'bitmap-mismatch', url: gmailUrl }, (message) => messages.push(message));
+      assert.equal(messages.find((message) => message.type === 'JOB_RESULT').error.code, 'SCREENSHOT_CAPTURE_FAILED');
+      assert.deepEqual(state.calls.detachedTabs, [gmailTab.id]);
+    });
+
+    it('fails when tile decode/stitching fails', async () => {
+      state.layoutMetrics = { cssContentSize: { width: 1280, height: 2600 }, cssVisualViewport: { clientWidth: 1280, clientHeight: 900 } };
+      state.windowState = { ...state.windowState, scrollY: 0, viewportWidth: 1280, viewportHeight: 900, pageWidth: 1280, pageHeight: 2600 };
+      state.calls.failCreateImageBitmap = true;
+      const messages = [];
+      await executeCentralCaptureJob({ jobId: 'stitch-fail', captureRequestId: 'stitch-fail', url: gmailUrl }, (message) => messages.push(message));
+      const out = messages.find((message) => message.type === 'JOB_RESULT');
+      assert.equal(out.error.code, 'SCREENSHOT_CAPTURE_FAILED');
+      assert.deepEqual(state.calls.detachedTabs, [gmailTab.id]);
+      assert.deepEqual(state.calls.restoreCalls, [{ scrollX: 0, scrollY: 0 }]);
+    });
+
+    it('reports tile capture failure and still detaches/restores', async () => {
+      state.layoutMetrics = { cssContentSize: { width: 1280, height: 2600 }, cssVisualViewport: { clientWidth: 1280, clientHeight: 900 } };
+      state.windowState = { ...state.windowState, scrollY: 5, viewportWidth: 1280, viewportHeight: 900, pageWidth: 1280, pageHeight: 2600 };
+      state.calls.failScreenshotOnTile = 1;
+      const messages = [];
+      await executeCentralCaptureJob({ jobId: 'tile-capture-fail', captureRequestId: 'tile-capture-fail', url: gmailUrl }, (message) => messages.push(message));
+      assert.equal(messages.find((message) => message.type === 'JOB_RESULT').error.code, 'SCREENSHOT_CAPTURE_FAILED');
+      assert.deepEqual(state.calls.restoreCalls, [{ scrollX: 0, scrollY: 5 }]);
+      assert.deepEqual(state.calls.detachedTabs, [gmailTab.id]);
+      // ensure stage diagnostics include errorCode
+      assert.ok(messages.some((m) => m.stage === 'screenshot.capture.tile' && m.status === 'failed' && m.errorCode === 'SCREENSHOT_CAPTURE_FAILED'));
     });
 
     it('creates an inactive dedicated tab and captures the website', async () => {

@@ -25,22 +25,43 @@ function createCaptureContext(job) {
   };
 }
 
-function logCaptureStage(context, stage, status, { tabId, errorCode } = {}) {
+function logCaptureStage(context, stage, status, details = {}) {
   const logger = status === 'failed' ? console.error : console.info;
-  logger('[central-capture]', {
+  const payload = {
     captureRequestId: context.captureRequestId,
     queueJobId: context.queueJobId,
     stage,
-    tabId,
+    tabId: details.tabId ?? context.tabId,
     elapsedMs: Date.now() - context.startedAt,
     status,
-    errorCode,
-  });
+  };
+  if (details.errorCode) payload.errorCode = details.errorCode;
+  if (details.errorMessage) payload.errorMessage = details.errorMessage;
+  if (details.tileIndex !== undefined) payload.tileIndex = details.tileIndex;
+  if (details.tileCount !== undefined) payload.tileCount = details.tileCount;
+  if (details.requestedScrollY !== undefined) payload.requestedScrollY = details.requestedScrollY;
+  if (details.actualScrollY !== undefined) payload.actualScrollY = details.actualScrollY;
+  if (details.pageWidth !== undefined) payload.pageWidth = details.pageWidth;
+  if (details.pageHeight !== undefined) payload.pageHeight = details.pageHeight;
+  if (details.initialPageWidth !== undefined) payload.initialPageWidth = details.initialPageWidth;
+  if (details.initialPageHeight !== undefined) payload.initialPageHeight = details.initialPageHeight;
+  if (details.layoutMetricsWidth !== undefined) payload.layoutMetricsWidth = details.layoutMetricsWidth;
+  if (details.layoutMetricsHeight !== undefined) payload.layoutMetricsHeight = details.layoutMetricsHeight;
+  if (details.viewportWidth !== undefined) payload.viewportWidth = details.viewportWidth;
+  if (details.viewportHeight !== undefined) payload.viewportHeight = details.viewportHeight;
+  if (details.devicePixelRatio !== undefined) payload.devicePixelRatio = details.devicePixelRatio;
+  if (details.expectedBitmapWidth !== undefined) payload.expectedBitmapWidth = details.expectedBitmapWidth;
+  if (details.expectedBitmapHeight !== undefined) payload.expectedBitmapHeight = details.expectedBitmapHeight;
+  if (details.actualBitmapWidth !== undefined) payload.actualBitmapWidth = details.actualBitmapWidth;
+  if (details.actualBitmapHeight !== undefined) payload.actualBitmapHeight = details.actualBitmapHeight;
+  if (details.captureStrategy) payload.captureStrategy = details.captureStrategy;
+  if (details.totalPixels !== undefined) payload.totalPixels = details.totalPixels;
+  logger('[central-capture]', payload);
 }
 
-function reportStage(context, reportProgress, stage, status, progress, tabId, errorCode) {
+function reportStage(context, reportProgress, stage, status, progress, tabId, errorCode, extra = {}) {
   const stageTabId = tabId ?? context.tabId;
-  logCaptureStage(context, stage, status, { tabId: stageTabId, errorCode });
+  logCaptureStage(context, stage, status, { tabId: stageTabId, errorCode, ...extra });
   try {
     reportProgress(progress, {
       stage,
@@ -48,6 +69,7 @@ function reportStage(context, reportProgress, stage, status, progress, tabId, er
       tabId: stageTabId,
       elapsedMs: Date.now() - context.startedAt,
       errorCode,
+      ...extra,
     });
   } catch {
     // A lost bridge must not turn a diagnostic progress update into an unhandled rejection.
@@ -93,7 +115,8 @@ async function runCaptureStage(context, reportProgress, {
   } catch (error) {
     const safeCode = /^[A-Z0-9_]{1,60}$/.test(error?.code || '') ? error.code : errorCode;
     reportStage(context, reportProgress, stage, 'failed', progress, tabId, safeCode);
-    throw Object.assign(new Error(errorMessage), {
+    const message = error?.timeout ? errorMessage : (error?.message || errorMessage);
+    throw Object.assign(new Error(message), {
       code: safeCode,
       elapsedMs: Date.now() - stageStartedAt,
       timeout: Boolean(error?.timeout),
@@ -314,8 +337,8 @@ async function captureCentralWebsiteJob(job, reportProgress, context = createCap
     } catch (error) {
       if (creation && error?.timeout) {
         creation.then((lateTab) => {
-          if (Number.isInteger(lateTab?.id)) chrome.tabs.remove(lateTab.id).catch(() => {});
-        }).catch(() => {});
+          if (Number.isInteger(lateTab?.id)) chrome.tabs.remove(lateTab.id).catch(() => { });
+        }).catch(() => { });
       }
       throw error;
     }
@@ -496,6 +519,73 @@ const SCREENSHOT_CAPTURE_TIMEOUT_MS = 90000;
 const SCREENSHOT_STITCH_TIMEOUT_MS = 15000;
 const SCREENSHOT_SCROLL_SETTLE_MS = 250;
 const SCREENSHOT_SCROLL_TIMEOUT_MS = 5000;
+const SCREENSHOT_DIMENSION_TOLERANCE_PX = 2;
+
+const pendingScreenshotCommands = new Map();
+
+function getPendingScreenshotCommand(tabId) {
+  return pendingScreenshotCommands.get(tabId);
+}
+
+function setPendingScreenshotCommand(tabId, entry) {
+  pendingScreenshotCommands.set(tabId, entry);
+}
+
+function clearPendingScreenshotCommand(tabId, commandPromise) {
+  const current = pendingScreenshotCommands.get(tabId);
+  if (!current) return;
+  if (current.commandPromise === commandPromise) {
+    pendingScreenshotCommands.delete(tabId);
+  }
+}
+
+export function __getPendingScreenshotCommandForTest(tabId) {
+  const entry = pendingScreenshotCommands.get(tabId);
+  if (!entry) return undefined;
+  return {
+    tabId,
+    startedAt: entry.startedAt,
+    captureRequestId: entry.captureRequestId,
+    queueJobId: entry.queueJobId,
+    timedOut: Boolean(entry.timedOut),
+  };
+}
+
+export function __clearPendingScreenshotCommandsForTest() {
+  pendingScreenshotCommands.clear();
+}
+
+async function getTabCaptureDiagnostics(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    return {
+      tabActive: Boolean(tab?.active),
+      tabStatus: typeof tab?.status === 'string' ? tab.status : undefined,
+      tabWindowId: Number.isInteger(tab?.windowId) ? tab.windowId : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+function getDimensionDelta(a, b) {
+  return Math.abs((Number(a) || 0) - (Number(b) || 0));
+}
+
+function dimensionsWithinTolerance(actual, expected, tolerance = SCREENSHOT_DIMENSION_TOLERANCE_PX) {
+  return getDimensionDelta(actual, expected) <= tolerance;
+}
+
+function createScreenshotDimensionsChangedError(details = {}) {
+  return Object.assign(
+    new Error('Page dimensions changed during screenshot capture.'),
+    {
+      code: 'SCREENSHOT_DIMENSIONS_CHANGED',
+      retryable: true,
+      details,
+    },
+  );
+}
 
 function base64ToUint8Array(base64) {
   const binary = atob(base64);
@@ -532,7 +622,21 @@ function getScreenshotLayout(layoutMetrics, fallbackWidth, fallbackHeight) {
   if (!captureWidth || !captureHeight) {
     throw Object.assign(new Error('Chrome DevTools could not determine the full-page dimensions.'), { code: 'SCREENSHOT_CAPTURE_FAILED' });
   }
-  return { captureWidth, captureHeight, viewportWidth, viewportHeight, deviceScaleFactor };
+  return {
+    captureWidth,
+    captureHeight,
+    viewportWidth,
+    viewportHeight,
+    deviceScaleFactor,
+    raw: {
+      contentWidth: Number(contentSize?.width) || 0,
+      contentHeight: Number(contentSize?.height) || 0,
+      layoutViewportWidth: Number(layoutViewport.clientWidth) || 0,
+      layoutViewportHeight: Number(layoutViewport.clientHeight) || 0,
+      visualViewportWidth: Number(visualViewport.clientWidth) || 0,
+      visualViewportHeight: Number(visualViewport.clientHeight) || 0,
+    },
+  };
 }
 
 function planScreenshotTiles({ captureWidth, captureHeight, viewportHeight }) {
@@ -629,41 +733,263 @@ async function restoreCaptureViewport(tabId, scroll) {
   }, [scroll]);
 }
 
-async function captureScreenshotTile(target, context) {
+async function captureScreenshotTile(target, context, tileMeta = {}) {
   const timeoutMs = Math.max(1, Math.min(SCREENSHOT_TILE_TIMEOUT_MS, context.deadline - Date.now()));
   if (timeoutMs <= 1) {
     throw Object.assign(new Error('Chrome did not finish capturing the screenshot in time.'), { code: 'SCREENSHOT_CAPTURE_TIMEOUT', timeout: true });
   }
-  const startedAt = Date.now();
+  const tabId = target?.tabId;
+  const pending = getPendingScreenshotCommand(tabId);
+  if (pending) {
+    console.error('[central-capture]', {
+      captureRequestId: context.captureRequestId,
+      queueJobId: context.queueJobId,
+      stage: 'screenshot.capture.cdp',
+      tabId,
+      elapsedMs: Date.now() - context.startedAt,
+      status: 'failed',
+      errorCode: 'SCREENSHOT_CAPTURE_FAILED',
+      errorMessage: 'Previous Page.captureScreenshot command is still pending for this tab.',
+      command: 'Page.captureScreenshot',
+      tileIndex: tileMeta.tileIndex,
+      tileCount: tileMeta.tileCount,
+      requestedScrollY: tileMeta.requestedScrollY,
+      viewportWidth: tileMeta.viewportWidth,
+      viewportHeight: tileMeta.viewportHeight,
+      devicePixelRatio: tileMeta.devicePixelRatio,
+      pendingSinceMs: pending.startedAt ? Date.now() - pending.startedAt : undefined,
+    });
+    throw Object.assign(new Error('A previous screenshot command is still pending for this tab.'), { code: 'SCREENSHOT_CAPTURE_FAILED' });
+  }
+
+  const tabDiagnostics = await getTabCaptureDiagnostics(tabId);
+  const commandArgs = {
+    format: 'png',
+    fromSurface: true,
+    captureBeyondViewport: false,
+  };
+  const commandStartedAt = Date.now();
+  console.info('[central-capture]', {
+    captureRequestId: context.captureRequestId,
+    queueJobId: context.queueJobId,
+    stage: 'screenshot.capture.cdp',
+    tabId,
+    elapsedMs: Date.now() - context.startedAt,
+    status: 'started',
+    command: 'Page.captureScreenshot',
+    tileIndex: tileMeta.tileIndex,
+    tileCount: tileMeta.tileCount,
+    requestedScrollY: tileMeta.requestedScrollY,
+    viewportWidth: tileMeta.viewportWidth,
+    viewportHeight: tileMeta.viewportHeight,
+    devicePixelRatio: tileMeta.devicePixelRatio,
+    timeoutMs,
+    ...tabDiagnostics,
+  });
+
+  let commandPromise;
+  let commandSettled = false;
+  try {
+    commandPromise = Promise.resolve().then(() => chrome.debugger.sendCommand(target, 'Page.captureScreenshot', commandArgs));
+  } catch (error) {
+    const safeCode = /^[A-Z0-9_]{1,60}$/.test(error?.code || '') ? error.code : 'SCREENSHOT_CAPTURE_FAILED';
+    console.error('[central-capture]', {
+      captureRequestId: context.captureRequestId,
+      queueJobId: context.queueJobId,
+      stage: 'screenshot.capture.cdp',
+      tabId,
+      elapsedMs: Date.now() - context.startedAt,
+      status: 'failed',
+      errorCode: safeCode,
+      errorMessage: error?.message || 'Page.captureScreenshot threw before dispatch.',
+      command: 'Page.captureScreenshot',
+      tileIndex: tileMeta.tileIndex,
+      tileCount: tileMeta.tileCount,
+      requestedScrollY: tileMeta.requestedScrollY,
+      viewportWidth: tileMeta.viewportWidth,
+      viewportHeight: tileMeta.viewportHeight,
+      devicePixelRatio: tileMeta.devicePixelRatio,
+      timeoutMs,
+      commandDurationMs: Date.now() - commandStartedAt,
+      ...tabDiagnostics,
+    });
+    throw Object.assign(new Error('Chrome DevTools could not capture the visible viewport.'), { code: safeCode });
+  }
+
+  setPendingScreenshotCommand(tabId, {
+    commandPromise,
+    startedAt: commandStartedAt,
+    captureRequestId: context.captureRequestId,
+    queueJobId: context.queueJobId,
+  });
+
+  commandPromise.then(
+    (value) => {
+      commandSettled = true;
+      clearPendingScreenshotCommand(tabId, commandPromise);
+      console.info('[central-capture]', {
+        captureRequestId: context.captureRequestId,
+        queueJobId: context.queueJobId,
+        stage: 'screenshot.capture.cdp',
+        tabId,
+        elapsedMs: Date.now() - context.startedAt,
+        status: 'completed',
+        command: 'Page.captureScreenshot',
+        tileIndex: tileMeta.tileIndex,
+        tileCount: tileMeta.tileCount,
+        requestedScrollY: tileMeta.requestedScrollY,
+        viewportWidth: tileMeta.viewportWidth,
+        viewportHeight: tileMeta.viewportHeight,
+        devicePixelRatio: tileMeta.devicePixelRatio,
+        timeoutMs,
+        commandDurationMs: Date.now() - commandStartedAt,
+        bytesBase64: typeof value?.data === 'string' ? value.data.length : 0,
+        ...tabDiagnostics,
+      });
+      return value;
+    },
+    (error) => {
+      commandSettled = true;
+      clearPendingScreenshotCommand(tabId, commandPromise);
+      const safeCode = /^[A-Z0-9_]{1,60}$/.test(error?.code || '') ? error.code : 'SCREENSHOT_CAPTURE_FAILED';
+      console.error('[central-capture]', {
+        captureRequestId: context.captureRequestId,
+        queueJobId: context.queueJobId,
+        stage: 'screenshot.capture.cdp',
+        tabId,
+        elapsedMs: Date.now() - context.startedAt,
+        status: 'failed',
+        errorCode: safeCode,
+        errorName: error?.name || 'Error',
+        errorMessage: error?.message || 'Page.captureScreenshot failed.',
+        command: 'Page.captureScreenshot',
+        tileIndex: tileMeta.tileIndex,
+        tileCount: tileMeta.tileCount,
+        requestedScrollY: tileMeta.requestedScrollY,
+        viewportWidth: tileMeta.viewportWidth,
+        viewportHeight: tileMeta.viewportHeight,
+        devicePixelRatio: tileMeta.devicePixelRatio,
+        timeoutMs,
+        commandDurationMs: Date.now() - commandStartedAt,
+        ...tabDiagnostics,
+      });
+      return null;
+    },
+  );
+
   let captured;
   try {
     captured = await withTimeout(
-      () => chrome.debugger.sendCommand(target, 'Page.captureScreenshot', {
-        format: 'png',
-        fromSurface: true,
-        captureBeyondViewport: false,
-      }),
+      () => commandPromise,
       timeoutMs,
       'SCREENSHOT_CAPTURE_TIMEOUT',
       'Chrome did not finish capturing the screenshot tile in time.',
     );
   } catch (error) {
-    if (error?.code === 'SCREENSHOT_CAPTURE_TIMEOUT' || error?.timeout) throw error;
-    throw Object.assign(new Error('Chrome DevTools could not capture the visible viewport.'), { code: 'SCREENSHOT_CAPTURE_FAILED' });
+    if (error?.code === 'SCREENSHOT_CAPTURE_TIMEOUT' || error?.timeout) {
+      const pendingEntry = getPendingScreenshotCommand(tabId);
+      if (pendingEntry && pendingEntry.commandPromise === commandPromise) pendingEntry.timedOut = true;
+      console.error('[central-capture]', {
+        captureRequestId: context.captureRequestId,
+        queueJobId: context.queueJobId,
+        stage: 'screenshot.capture.cdp',
+        tabId,
+        elapsedMs: Date.now() - context.startedAt,
+        status: 'failed',
+        errorCode: 'SCREENSHOT_CAPTURE_TIMEOUT',
+        errorName: error?.name || 'Error',
+        errorMessage: error?.message || 'Page.captureScreenshot timed out.',
+        command: 'Page.captureScreenshot',
+        tileIndex: tileMeta.tileIndex,
+        tileCount: tileMeta.tileCount,
+        requestedScrollY: tileMeta.requestedScrollY,
+        viewportWidth: tileMeta.viewportWidth,
+        viewportHeight: tileMeta.viewportHeight,
+        devicePixelRatio: tileMeta.devicePixelRatio,
+        timeoutMs,
+        commandDurationMs: Date.now() - commandStartedAt,
+        commandSettled,
+        commandStillPending: !commandSettled,
+        ...tabDiagnostics,
+      });
+      throw error;
+    }
+    const safeCode = /^[A-Z0-9_]{1,60}$/.test(error?.code || '') ? error.code : 'SCREENSHOT_CAPTURE_FAILED';
+    console.error('[central-capture]', {
+      captureRequestId: context.captureRequestId,
+      queueJobId: context.queueJobId,
+      stage: 'screenshot.capture.cdp',
+      tabId,
+      elapsedMs: Date.now() - context.startedAt,
+      status: 'failed',
+      errorCode: safeCode,
+      errorName: error?.name || 'Error',
+      errorMessage: error?.message || 'Page.captureScreenshot failed.',
+      command: 'Page.captureScreenshot',
+      tileIndex: tileMeta.tileIndex,
+      tileCount: tileMeta.tileCount,
+      requestedScrollY: tileMeta.requestedScrollY,
+      viewportWidth: tileMeta.viewportWidth,
+      viewportHeight: tileMeta.viewportHeight,
+      devicePixelRatio: tileMeta.devicePixelRatio,
+      timeoutMs,
+      commandDurationMs: Date.now() - commandStartedAt,
+      ...tabDiagnostics,
+    });
+    throw Object.assign(new Error('Chrome DevTools could not capture the visible viewport.'), { code: safeCode === 'SCREENSHOT_CAPTURE_FAILED' ? 'SCREENSHOT_CAPTURE_FAILED' : safeCode });
   }
   if (!captured?.data) {
+    console.error('[central-capture]', {
+      captureRequestId: context.captureRequestId,
+      queueJobId: context.queueJobId,
+      stage: 'screenshot.capture.cdp',
+      tabId,
+      elapsedMs: Date.now() - context.startedAt,
+      status: 'failed',
+      errorCode: 'SCREENSHOT_CAPTURE_FAILED',
+      errorMessage: 'Page.captureScreenshot returned no data.',
+      command: 'Page.captureScreenshot',
+      tileIndex: tileMeta.tileIndex,
+      tileCount: tileMeta.tileCount,
+      requestedScrollY: tileMeta.requestedScrollY,
+      viewportWidth: tileMeta.viewportWidth,
+      viewportHeight: tileMeta.viewportHeight,
+      devicePixelRatio: tileMeta.devicePixelRatio,
+      timeoutMs,
+      commandDurationMs: Date.now() - commandStartedAt,
+      ...tabDiagnostics,
+    });
     throw Object.assign(new Error('Chrome DevTools returned no screenshot data.'), { code: 'SCREENSHOT_CAPTURE_FAILED' });
   }
-  return { bytes: base64ToUint8Array(captured.data), durationMs: Date.now() - startedAt };
+  clearPendingScreenshotCommand(tabId, commandPromise);
+  return { bytes: base64ToUint8Array(captured.data), durationMs: Date.now() - commandStartedAt };
 }
 
 async function stitchScreenshotTiles(tiles, captureWidth, captureHeight, context) {
   if (typeof OffscreenCanvas === 'undefined') {
+    console.error('[central-capture]', {
+      captureRequestId: context.captureRequestId,
+      queueJobId: context.queueJobId,
+      stage: 'screenshot.stitch',
+      elapsedMs: Date.now() - context.startedAt,
+      status: 'failed',
+      errorCode: 'SCREENSHOT_CAPTURE_FAILED',
+      errorMessage: 'OffscreenCanvas unavailable.',
+    });
     throw Object.assign(new Error('OffscreenCanvas is unavailable for stitched screenshot capture.'), { code: 'SCREENSHOT_CAPTURE_FAILED' });
   }
   const canvas = new OffscreenCanvas(captureWidth, captureHeight);
   const ctx = canvas.getContext('2d');
   if (!ctx) {
+    console.error('[central-capture]', {
+      captureRequestId: context.captureRequestId,
+      queueJobId: context.queueJobId,
+      stage: 'screenshot.stitch',
+      elapsedMs: Date.now() - context.startedAt,
+      status: 'failed',
+      errorCode: 'SCREENSHOT_CAPTURE_FAILED',
+      errorMessage: 'Canvas 2d context unavailable.',
+    });
     throw Object.assign(new Error('A canvas context could not be created for stitched screenshot capture.'), { code: 'SCREENSHOT_CAPTURE_FAILED' });
   }
   if (typeof ctx.fillRect === 'function') {
@@ -673,16 +999,53 @@ async function stitchScreenshotTiles(tiles, captureWidth, captureHeight, context
   let coveredBottom = 0;
   for (const tile of tiles) {
     const remaining = Math.max(1, Math.min(SCREENSHOT_STITCH_TIMEOUT_MS, context.deadline - Date.now()));
-    const bitmap = await withTimeout(
-      () => createImageBitmap(new Blob([tile.bytes], { type: 'image/png' })),
-      remaining,
-      'SCREENSHOT_CAPTURE_TIMEOUT',
-      'Screenshot tile decoding timed out.',
-    );
+    let bitmap;
+    try {
+      bitmap = await withTimeout(
+        () => createImageBitmap(new Blob([tile.bytes], { type: 'image/png' })),
+        remaining,
+        'SCREENSHOT_CAPTURE_TIMEOUT',
+        'Screenshot tile decoding timed out.',
+      );
+    } catch (error) {
+      const safeCode = /^[A-Z0-9_]{1,60}$/.test(error?.code || '') ? error.code : 'SCREENSHOT_CAPTURE_FAILED';
+      console.error('[central-capture]', {
+        captureRequestId: context.captureRequestId,
+        queueJobId: context.queueJobId,
+        stage: 'screenshot.stitch',
+        elapsedMs: Date.now() - context.startedAt,
+        status: 'failed',
+        errorCode: safeCode,
+        errorMessage: 'Tile decode failed.',
+        tileIndex: tile.index + 1,
+        tileCount: tile.total,
+        expectedBitmapWidth: tile.expectedBitmapWidth,
+        expectedBitmapHeight: tile.expectedBitmapHeight,
+      });
+      throw error;
+    }
     try {
       const expectedWidth = tile.expectedBitmapWidth;
       const expectedHeight = tile.expectedBitmapHeight;
       if (bitmap.width !== expectedWidth || bitmap.height !== expectedHeight) {
+        console.error('[central-capture]', {
+          captureRequestId: context.captureRequestId,
+          queueJobId: context.queueJobId,
+          stage: 'screenshot.stitch',
+          elapsedMs: Date.now() - context.startedAt,
+          status: 'failed',
+          errorCode: 'SCREENSHOT_CAPTURE_FAILED',
+          errorMessage: 'Tile bitmap dimensions mismatch.',
+          tileIndex: tile.index + 1,
+          tileCount: tile.total,
+          expectedBitmapWidth: expectedWidth,
+          expectedBitmapHeight: expectedHeight,
+          actualBitmapWidth: bitmap.width,
+          actualBitmapHeight: bitmap.height,
+          devicePixelRatio: tile.deviceScaleFactor,
+          viewportWidth: tile.viewportWidth,
+          viewportHeight: tile.viewportHeight,
+        });
         throw Object.assign(
           new Error(`Screenshot tile ${tile.index + 1}/${tile.total} dimensions ${bitmap.width}x${bitmap.height} did not match expected ${expectedWidth}x${expectedHeight}.`),
           { code: 'SCREENSHOT_CAPTURE_FAILED' },
@@ -692,6 +1055,20 @@ async function stitchScreenshotTiles(tiles, captureWidth, captureHeight, context
       const sourceHeightPx = Math.max(0, Math.min(bitmap.height, Math.round((captureHeight - drawY) * (tile.deviceScaleFactor || 1))));
       const sourceWidthPx = Math.max(0, Math.min(bitmap.width, Math.round(captureWidth * (tile.deviceScaleFactor || 1))));
       if (!sourceHeightPx || !sourceWidthPx) {
+        console.error('[central-capture]', {
+          captureRequestId: context.captureRequestId,
+          queueJobId: context.queueJobId,
+          stage: 'screenshot.stitch',
+          elapsedMs: Date.now() - context.startedAt,
+          status: 'failed',
+          errorCode: 'SCREENSHOT_CAPTURE_FAILED',
+          errorMessage: 'Tile produced no usable pixels.',
+          tileIndex: tile.index + 1,
+          tileCount: tile.total,
+          actualScrollY: drawY,
+          pageWidth: captureWidth,
+          pageHeight: captureHeight,
+        });
         throw Object.assign(new Error(`Screenshot tile ${tile.index + 1}/${tile.total} produced no usable pixels.`), { code: 'SCREENSHOT_CAPTURE_FAILED' });
       }
       const destWidth = sourceWidthPx / (tile.deviceScaleFactor || 1);
@@ -703,14 +1080,44 @@ async function stitchScreenshotTiles(tiles, captureWidth, captureHeight, context
     }
   }
   if (coveredBottom + 1 < captureHeight) {
+    console.error('[central-capture]', {
+      captureRequestId: context.captureRequestId,
+      queueJobId: context.queueJobId,
+      stage: 'screenshot.stitch',
+      elapsedMs: Date.now() - context.startedAt,
+      status: 'failed',
+      errorCode: 'SCREENSHOT_CAPTURE_FAILED',
+      errorMessage: 'Stitched tiles did not cover full page.',
+      coveredBottom,
+      pageHeight: captureHeight,
+      tileCount: tiles.length,
+    });
     throw Object.assign(new Error('Screenshot tiles did not cover the full page height.'), { code: 'SCREENSHOT_CAPTURE_FAILED' });
   }
-  const blob = await withTimeout(
-    () => canvas.convertToBlob({ type: 'image/png' }),
-    Math.max(1, Math.min(SCREENSHOT_STITCH_TIMEOUT_MS, context.deadline - Date.now())),
-    'SCREENSHOT_CAPTURE_TIMEOUT',
-    'Encoding the stitched screenshot timed out.',
-  );
+  let blob;
+  try {
+    blob = await withTimeout(
+      () => canvas.convertToBlob({ type: 'image/png' }),
+      Math.max(1, Math.min(SCREENSHOT_STITCH_TIMEOUT_MS, context.deadline - Date.now())),
+      'SCREENSHOT_CAPTURE_TIMEOUT',
+      'Encoding the stitched screenshot timed out.',
+    );
+  } catch (error) {
+    const safeCode = /^[A-Z0-9_]{1,60}$/.test(error?.code || '') ? error.code : 'SCREENSHOT_CAPTURE_FAILED';
+    console.error('[central-capture]', {
+      captureRequestId: context.captureRequestId,
+      queueJobId: context.queueJobId,
+      stage: 'screenshot.stitch',
+      elapsedMs: Date.now() - context.startedAt,
+      status: 'failed',
+      errorCode: safeCode,
+      errorMessage: 'Canvas convertToBlob failed.',
+      pageWidth: captureWidth,
+      pageHeight: captureHeight,
+      tileCount: tiles.length,
+    });
+    throw error;
+  }
   const data = await blobToDataUrl(blob);
   return { data, byteSize: blob.size };
 }
@@ -719,7 +1126,8 @@ async function captureWithDevTools(tabId, width, height, context, reportProgress
   const target = { tabId };
   let attachPromise;
   let originalScroll;
-  let currentUrl;
+  const captureInitialUrl = { value: null };
+  let dimensions;
   try {
     await runCaptureStage(context, reportProgress, {
       stage: 'debugger.attach',
@@ -735,7 +1143,7 @@ async function captureWithDevTools(tabId, width, height, context, reportProgress
     });
   } catch (error) {
     if (error?.timeout && attachPromise) {
-      attachPromise.then(() => chrome.debugger.detach(target).catch(() => {})).catch(() => {});
+      attachPromise.then(() => chrome.debugger.detach(target).catch(() => { })).catch(() => { });
     }
     throw error;
   }
@@ -751,58 +1159,99 @@ async function captureWithDevTools(tabId, width, height, context, reportProgress
       operation: () => chrome.debugger.sendCommand(target, 'Page.enable'),
     });
 
-    const dimensions = await runCaptureStage(context, reportProgress, {
+    const measureDimensions = async () => {
+      const layoutMetrics = await chrome.debugger.sendCommand(target, 'Page.getLayoutMetrics');
+      const layout = getScreenshotLayout(layoutMetrics, width, height);
+      const windowState = await withTimeout(
+        () => getCaptureWindowState(tabId),
+        5000,
+        'SCREENSHOT_CAPTURE_FAILED',
+        'Chrome could not read the capture tab scroll position.',
+      );
+      if (captureInitialUrl.value && windowState.url && windowState.url !== captureInitialUrl.value) {
+        throw Object.assign(new Error('The page route changed during screenshot capture.'), { code: 'TARGET_MISMATCH' });
+      }
+      if (!originalScroll) originalScroll = { scrollX: windowState.scrollX || 0, scrollY: windowState.scrollY || 0 };
+      if (!captureInitialUrl.value) captureInitialUrl.value = windowState.url;
+      const tabDiagnostics = await getTabCaptureDiagnostics(tabId);
+      console.info('[central-capture]', {
+        captureRequestId: context.captureRequestId,
+        queueJobId: context.queueJobId,
+        stage: 'screenshot.metrics',
+        tabId,
+        elapsedMs: Date.now() - context.startedAt,
+        status: 'completed',
+        viewportWidth: Math.max(1, Math.ceil(windowState.viewportWidth || layout.viewportWidth)),
+        viewportHeight: Math.max(1, Math.ceil(windowState.viewportHeight || layout.viewportHeight)),
+        devicePixelRatio: Number.isFinite(windowState.devicePixelRatio) && windowState.devicePixelRatio > 0 ? windowState.devicePixelRatio : layout.deviceScaleFactor,
+        pageWidth: Math.max(1, Math.ceil(windowState.pageWidth || 0)),
+        pageHeight: Math.max(1, Math.ceil(windowState.pageHeight || 0)),
+        layoutMetricsWidth: layout.captureWidth,
+        layoutMetricsHeight: layout.captureHeight,
+        ...tabDiagnostics,
+      });
+
+      // DOM dimensions are authoritative; CDP metrics are retained for diagnosis.
+      const domPageWidth = Math.max(1, Math.ceil(windowState.pageWidth || 0));
+      const domPageHeight = Math.max(1, Math.ceil(windowState.pageHeight || 0));
+      const effectiveLayout = {
+        ...layout,
+        captureWidth: domPageWidth || layout.captureWidth,
+        captureHeight: domPageHeight || layout.captureHeight,
+        viewportWidth: Math.max(1, Math.ceil(windowState.viewportWidth || layout.viewportWidth)),
+        viewportHeight: Math.max(1, Math.ceil(windowState.viewportHeight || layout.viewportHeight)),
+        deviceScaleFactor: Number.isFinite(windowState.devicePixelRatio) && windowState.devicePixelRatio > 0
+          ? windowState.devicePixelRatio
+          : layout.deviceScaleFactor,
+        initialPageWidth: domPageWidth || layout.captureWidth,
+        initialPageHeight: domPageHeight || layout.captureHeight,
+        layoutMetricsWidth: layout.captureWidth,
+        layoutMetricsHeight: layout.captureHeight,
+      };
+      const plan = planScreenshotTiles(effectiveLayout);
+      console.info('[central-capture]', {
+        captureRequestId: context.captureRequestId,
+        queueJobId: context.queueJobId,
+        stage: 'screenshot.plan',
+        tabId,
+        elapsedMs: Date.now() - context.startedAt,
+        status: 'completed',
+        captureStrategy: 'viewport-scroll-stitch',
+        width: effectiveLayout.captureWidth,
+        height: effectiveLayout.captureHeight,
+        initialPageWidth: effectiveLayout.initialPageWidth,
+        initialPageHeight: effectiveLayout.initialPageHeight,
+        layoutMetricsWidth: effectiveLayout.layoutMetricsWidth,
+        layoutMetricsHeight: effectiveLayout.layoutMetricsHeight,
+        domPageWidth,
+        domPageHeight,
+        cdpContentWidth: layout.raw?.contentWidth,
+        cdpContentHeight: layout.raw?.contentHeight,
+        viewportWidth: effectiveLayout.viewportWidth,
+        viewportHeight: effectiveLayout.viewportHeight,
+        devicePixelRatio: effectiveLayout.deviceScaleFactor,
+        tileCount: plan.tileCount,
+        tileHeight: plan.tileHeight,
+        totalPixels: plan.totalPixels,
+        originalScrollY: originalScroll.scrollY,
+      });
+      return { ...effectiveLayout, ...plan };
+    };
+
+    dimensions = await runCaptureStage(context, reportProgress, {
       stage: 'screenshot.metrics',
       progress: 'Measuring the full page for screenshot capture.',
       tabId,
       timeoutMs: 10000,
       errorCode: 'SCREENSHOT_CAPTURE_FAILED',
       errorMessage: 'Chrome DevTools could not measure the page for capture.',
-      operation: async () => {
-        const layoutMetrics = await chrome.debugger.sendCommand(target, 'Page.getLayoutMetrics');
-        const layout = getScreenshotLayout(layoutMetrics, width, height);
-        const windowState = await withTimeout(
-          () => getCaptureWindowState(tabId),
-          5000,
-          'SCREENSHOT_CAPTURE_FAILED',
-          'Chrome could not read the capture tab scroll position.',
-        );
-        originalScroll = { scrollX: windowState.scrollX || 0, scrollY: windowState.scrollY || 0 };
-        currentUrl = windowState.url;
-        const effectiveLayout = {
-          ...layout,
-          captureWidth: Math.max(layout.captureWidth, Math.ceil(windowState.pageWidth || 0)),
-          captureHeight: Math.max(layout.captureHeight, Math.ceil(windowState.pageHeight || 0)),
-          viewportWidth: Math.max(1, Math.ceil(windowState.viewportWidth || layout.viewportWidth)),
-          viewportHeight: Math.max(1, Math.ceil(windowState.viewportHeight || layout.viewportHeight)),
-          deviceScaleFactor: Number.isFinite(windowState.devicePixelRatio) && windowState.devicePixelRatio > 0
-            ? windowState.devicePixelRatio
-            : layout.deviceScaleFactor,
-        };
-        const plan = planScreenshotTiles(effectiveLayout);
-        console.info('[central-capture]', {
-          captureRequestId: context.captureRequestId,
-          queueJobId: context.queueJobId,
-          stage: 'screenshot.plan',
-          tabId,
-          elapsedMs: Date.now() - context.startedAt,
-          status: 'completed',
-          captureStrategy: 'viewport-scroll-stitch',
-          width: effectiveLayout.captureWidth,
-          height: effectiveLayout.captureHeight,
-          viewportWidth: effectiveLayout.viewportWidth,
-          viewportHeight: effectiveLayout.viewportHeight,
-          deviceScaleFactor: effectiveLayout.deviceScaleFactor,
-          tileCount: plan.tileCount,
-          tileHeight: plan.tileHeight,
-          totalPixels: plan.totalPixels,
-          originalScrollY: originalScroll.scrollY,
-        });
-        return { ...effectiveLayout, ...plan };
-      },
+      operation: measureDimensions,
     });
 
-    const screenshot = await runCaptureStage(context, reportProgress, {
+    let screenshot;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        screenshot = await runCaptureStage(context, reportProgress, {
       stage: 'screenshot.capture',
       progress: `Capturing the full page in ${dimensions.tileCount} viewport tile(s).`,
       tabId,
@@ -830,29 +1279,135 @@ async function captureWithDevTools(tabId, width, height, context, reportProgress
           });
 
           const startedAt = Date.now();
+          let scrollState;
           try {
-            const scrollState = await withTimeout(
+            scrollState = await withTimeout(
               () => scrollCaptureViewport(tabId, tile.y),
               Math.max(1, Math.min(SCREENSHOT_SCROLL_TIMEOUT_MS, context.deadline - Date.now())),
               'SCREENSHOT_CAPTURE_TIMEOUT',
               'Scrolling the page for screenshot capture timed out.',
             );
-            currentUrl = scrollState.url || currentUrl;
-            if (currentUrl && scrollState.url && scrollState.url !== currentUrl) {
-              throw Object.assign(new Error('The page route changed during screenshot capture.'), { code: 'TARGET_MISMATCH' });
-            }
-            if (scrollState.pageHeight !== dimensions.captureHeight || scrollState.pageWidth !== dimensions.captureWidth) {
-              throw Object.assign(new Error('The page size changed during screenshot capture.'), { code: 'SCREENSHOT_CAPTURE_FAILED' });
+            if (captureInitialUrl.value && scrollState.url && scrollState.url !== captureInitialUrl.value) {
+              throw Object.assign(new Error('The page route changed during screenshot capture.'), { code: 'TARGET_MISMATCH' },);
+            };
+
+            const initialPageWidth = dimensions.initialPageWidth || dimensions.captureWidth;
+            const initialPageHeight = dimensions.initialPageHeight || dimensions.captureHeight;
+            const currentPageWidth = Math.max(1, Math.ceil(scrollState.pageWidth || 0));
+            const currentPageHeight = Math.max(1, Math.ceil(scrollState.pageHeight || 0));
+            const widthDelta = getDimensionDelta(currentPageWidth, initialPageWidth);
+            const heightDelta = getDimensionDelta(currentPageHeight, initialPageHeight);
+            if (!dimensionsWithinTolerance(currentPageWidth, initialPageWidth) || !dimensionsWithinTolerance(currentPageHeight, initialPageHeight)) {
+              console.error('[central-capture]', {
+                captureRequestId: context.captureRequestId,
+                queueJobId: context.queueJobId,
+                stage: 'screenshot.capture.tile',
+                tabId,
+                elapsedMs: Date.now() - context.startedAt,
+                status: 'failed',
+                errorCode: 'SCREENSHOT_DIMENSIONS_CHANGED',
+                errorMessage: 'Page dimensions changed during capture.',
+                tileIndex: tile.index + 1,
+                tileCount: tile.total,
+                requestedScrollY: tile.y,
+                actualScrollY: scrollState.scrollY,
+                initialPageWidth,
+                initialPageHeight,
+                pageWidth: currentPageWidth,
+                pageHeight: currentPageHeight,
+                widthDelta,
+                heightDelta,
+                viewportWidth: scrollState.viewportWidth,
+                viewportHeight: scrollState.viewportHeight,
+                devicePixelRatio: scrollState.devicePixelRatio,
+              });
+              throw createScreenshotDimensionsChangedError({
+                type: 'page',
+                initialPageWidth,
+                initialPageHeight,
+                currentPageWidth,
+                currentPageHeight,
+                tileIndex: tile.index + 1,
+              });
             }
 
-            const result = await captureScreenshotTile(target, context);
             const viewportWidth = Math.max(1, Math.ceil(scrollState.viewportWidth || dimensions.viewportWidth));
             const viewportHeight = Math.max(1, Math.ceil(scrollState.viewportHeight || dimensions.viewportHeight));
+            if (!dimensionsWithinTolerance(viewportWidth, dimensions.viewportWidth) || !dimensionsWithinTolerance(viewportHeight, dimensions.viewportHeight)) {
+              console.error('[central-capture]', {
+                captureRequestId: context.captureRequestId,
+                queueJobId: context.queueJobId,
+                stage: 'screenshot.capture.tile',
+                tabId,
+                elapsedMs: Date.now() - context.startedAt,
+                status: 'failed',
+                errorCode: 'SCREENSHOT_DIMENSIONS_CHANGED',
+                errorMessage: 'Viewport dimensions changed during capture.',
+                tileIndex: tile.index + 1,
+                tileCount: tile.total,
+                requestedScrollY: tile.y,
+                actualScrollY: scrollState.scrollY,
+                initialPageWidth,
+                initialPageHeight,
+                pageWidth: currentPageWidth,
+                pageHeight: currentPageHeight,
+                viewportWidth,
+                viewportHeight,
+                expectedViewportWidth: dimensions.viewportWidth,
+                expectedViewportHeight: dimensions.viewportHeight,
+                devicePixelRatio: scrollState.devicePixelRatio,
+              });
+              throw createScreenshotDimensionsChangedError({
+                type: 'viewport',
+                expectedViewportWidth: dimensions.viewportWidth,
+                expectedViewportHeight: dimensions.viewportHeight,
+                currentViewportWidth: viewportWidth,
+                currentViewportHeight: viewportHeight,
+                tileIndex: tile.index + 1,
+              });
+            }
+
+            const maxScrollY = Math.max(0, currentPageHeight - viewportHeight);
+            const expectedScrollY = Math.min(tile.y, maxScrollY);
+            if (!dimensionsWithinTolerance(scrollState.scrollY, expectedScrollY)) {
+              console.error('[central-capture]', {
+                captureRequestId: context.captureRequestId,
+                queueJobId: context.queueJobId,
+                stage: 'screenshot.capture.tile',
+                tabId,
+                elapsedMs: Date.now() - context.startedAt,
+                status: 'failed',
+                errorCode: 'SCREENSHOT_CAPTURE_FAILED',
+                errorMessage: 'Scroll position did not reach requested position.',
+                tileIndex: tile.index + 1,
+                tileCount: tile.total,
+                requestedScrollY: tile.y,
+                expectedScrollY,
+                actualScrollY: scrollState.scrollY,
+                initialPageWidth,
+                initialPageHeight,
+                pageWidth: currentPageWidth,
+                pageHeight: currentPageHeight,
+                viewportWidth,
+                viewportHeight,
+                devicePixelRatio: scrollState.devicePixelRatio,
+              });
+              throw Object.assign(new Error('The page did not scroll to the requested capture position.'), { code: 'SCREENSHOT_CAPTURE_FAILED' });
+            }
+
             const deviceScaleFactor = Number.isFinite(scrollState.devicePixelRatio) && scrollState.devicePixelRatio > 0
               ? scrollState.devicePixelRatio
               : dimensions.deviceScaleFactor;
             const expectedBitmapWidth = Math.round(viewportWidth * deviceScaleFactor);
             const expectedBitmapHeight = Math.round(viewportHeight * deviceScaleFactor);
+            const result = await captureScreenshotTile(target, context, {
+              tileIndex: tile.index + 1,
+              tileCount: tile.total,
+              requestedScrollY: tile.y,
+              viewportWidth,
+              viewportHeight,
+              devicePixelRatio: deviceScaleFactor,
+            });
 
             tileResults.push({
               ...tile,
@@ -875,6 +1430,12 @@ async function captureWithDevTools(tabId, width, height, context, reportProgress
               tileCount: tile.total,
               requestedScrollY: tile.y,
               actualScrollY: scrollState.scrollY,
+              initialPageWidth,
+              initialPageHeight,
+              pageWidth: currentPageWidth,
+              pageHeight: currentPageHeight,
+              layoutMetricsWidth: dimensions.layoutMetricsWidth,
+              layoutMetricsHeight: dimensions.layoutMetricsHeight,
               viewportWidth,
               viewportHeight,
               devicePixelRatio: deviceScaleFactor,
@@ -884,7 +1445,7 @@ async function captureWithDevTools(tabId, width, height, context, reportProgress
             });
           } catch (error) {
             const safeCode = /^[A-Z0-9_]{1,60}$/.test(error?.code || '') ? error.code : 'SCREENSHOT_CAPTURE_FAILED';
-            console.error('[central-capture]', {
+            const diagnostic = {
               captureRequestId: context.captureRequestId,
               queueJobId: context.queueJobId,
               stage: 'screenshot.capture.tile',
@@ -892,12 +1453,40 @@ async function captureWithDevTools(tabId, width, height, context, reportProgress
               elapsedMs: Date.now() - context.startedAt,
               status: 'failed',
               errorCode: safeCode,
+              errorMessage: error?.message || 'Screenshot tile capture failed.',
               tileIndex: tile.index + 1,
               tileCount: tile.total,
               requestedScrollY: tile.y,
+              actualScrollY: scrollState?.scrollY,
+              initialPageWidth: dimensions.initialPageWidth || dimensions.captureWidth,
+              initialPageHeight: dimensions.initialPageHeight || dimensions.captureHeight,
+              pageWidth: scrollState?.pageWidth,
+              pageHeight: scrollState?.pageHeight,
+              viewportWidth: scrollState?.viewportWidth,
+              viewportHeight: scrollState?.viewportHeight,
+              devicePixelRatio: scrollState?.devicePixelRatio,
               tileHeight: tile.height,
               tileDurationMs: Date.now() - startedAt,
-            });
+            };
+            console.error('[central-capture]', diagnostic);
+            try {
+              reportProgress('Screenshot tile capture failed.', {
+                stage: 'screenshot.capture.tile',
+                status: 'failed',
+                tabId,
+                elapsedMs: diagnostic.elapsedMs,
+                errorCode: safeCode,
+                tileIndex: tile.index + 1,
+                tileCount: tile.total,
+                requestedScrollY: tile.y,
+                actualScrollY: scrollState?.scrollY,
+              });
+            } catch {
+              // Diagnostic progress must not mask the original capture failure.
+            }
+            if (error && typeof error === 'object' && !/^[A-Z0-9_]{1,60}$/.test(error.code || '')) {
+              error.code = safeCode;
+            }
             throw error;
           }
         }
@@ -927,6 +1516,26 @@ async function captureWithDevTools(tabId, width, height, context, reportProgress
         return stitched;
       },
     });
+        break;
+      } catch (error) {
+        if (error?.code !== 'SCREENSHOT_DIMENSIONS_CHANGED' || attempt > 0) throw error;
+        if (cancelledJobs.has(context.queueJobId)) {
+          throw Object.assign(new Error('Capture request was cancelled.'), { code: 'CANCELLED' });
+        }
+        if (context.deadline - Date.now() <= 0) {
+          throw Object.assign(new Error('Chrome did not finish capturing the screenshot in time.'), { code: 'SCREENSHOT_CAPTURE_TIMEOUT', timeout: true });
+        }
+        dimensions = await runCaptureStage(context, reportProgress, {
+          stage: 'screenshot.metrics',
+          progress: 'Re-measuring the page after its dimensions changed.',
+          tabId,
+          timeoutMs: 10000,
+          errorCode: 'SCREENSHOT_CAPTURE_FAILED',
+          errorMessage: 'Chrome DevTools could not re-measure the page for capture.',
+          operation: measureDimensions,
+        });
+      }
+    }
 
     return { data: screenshot.data, width: dimensions.captureWidth, height: dimensions.captureHeight };
   } catch (error) {
@@ -979,7 +1588,7 @@ async function captureWithDevTools(tabId, width, height, context, reportProgress
 
 async function captureTab(tabId, sourceUrl) {
   const context = createCaptureContext({ jobId: 'direct-tab-capture', timeoutMs: DEFAULT_CENTRAL_JOB_TIMEOUT_MS });
-  const reportProgress = () => {};
+  const reportProgress = () => { };
   const tab = await runCaptureStage(context, reportProgress, {
     stage: 'tab.inspect',
     progress: 'Checking the selected Chrome tab.',
@@ -1045,7 +1654,7 @@ let captureQueue = Promise.resolve();
 
 function enqueueCapture(task) {
   const taskResult = captureQueue.then(task, task);
-  captureQueue = taskResult.catch(() => {});
+  captureQueue = taskResult.catch(() => { });
   return taskResult;
 }
 
