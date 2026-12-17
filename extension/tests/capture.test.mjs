@@ -18,6 +18,7 @@ const state = {
     hasPassword: false,
     hasEmail: false,
     gmailAppVisible: true,
+    gmailMessageVisible: true,
   },
   calls: {
     queriedWindows: [],
@@ -27,6 +28,8 @@ const state = {
     createdTabs: 0,
     reloadedTabs: [],
     updatedTabs: [],
+    failScreenshot: false,
+    navigateDuringScreenshotTo: undefined,
   },
 };
 
@@ -39,7 +42,13 @@ const chromeMock = {
     get: async (tabId) => state.tabs.find((tab) => tab.id === tabId),
     create: async () => { state.calls.createdTabs += 1; },
     reload: async (tabId) => { state.calls.reloadedTabs.push(tabId); },
-    update: async (tabId) => { state.calls.updatedTabs.push(tabId); },
+    update: async (tabId, properties) => {
+      state.calls.updatedTabs.push(tabId);
+      const tab = state.tabs.find((item) => item.id === tabId);
+      Object.assign(tab, properties);
+      if (properties.url) state.page.url = properties.url;
+      return tab;
+    },
   },
   scripting: {
     executeScript: async ({ func }) => {
@@ -55,6 +64,11 @@ const chromeMock = {
     sendCommand: async ({ tabId }, method) => {
       if (method === 'Page.getLayoutMetrics') return { cssContentSize: { width: 1280, height: 2600 } };
       if (method === 'Page.captureScreenshot') {
+        if (state.calls.failScreenshot) throw new Error('CDP screenshot failed.');
+        if (state.calls.navigateDuringScreenshotTo) {
+          state.tabs[0].url = state.calls.navigateDuringScreenshotTo;
+          state.page.url = state.calls.navigateDuringScreenshotTo;
+        }
         state.calls.screenshotTabs.push(tabId);
         return { data: 'cG5n' };
       }
@@ -67,13 +81,23 @@ const chromeMock = {
       addListener() {},
     },
   },
+  storage: {
+    local: {
+      get: async () => ({}),
+    },
+    onChanged: {
+      addListener() {},
+    },
+  },
 };
 
 let handleMessage;
+let executeCentralCaptureJob;
+let connectCentralBridge;
 
 before(async () => {
   globalThis.chrome = chromeMock;
-  ({ handleMessage } = await import('../src/background.js?capture-test'));
+  ({ handleMessage, executeCentralCaptureJob, connectCentralBridge } = await import('../src/background.js?capture-test'));
 });
 
 after(() => {
@@ -88,6 +112,7 @@ beforeEach(() => {
     hasPassword: false,
     hasEmail: false,
     gmailAppVisible: true,
+    gmailMessageVisible: true,
   };
   state.calls.queriedWindows.length = 0;
   state.calls.attachedTabs.length = 0;
@@ -96,9 +121,173 @@ beforeEach(() => {
   state.calls.createdTabs = 0;
   state.calls.reloadedTabs.length = 0;
   state.calls.updatedTabs.length = 0;
+  state.calls.failScreenshot = false;
+  state.calls.navigateDuringScreenshotTo = undefined;
 });
 
 describe('existing Chrome tab capture', () => {
+  it('responds to the extension readiness ping', async () => {
+    assert.deepEqual(await handleMessage({ type: 'PING' }), { ready: true });
+  });
+
+  describe('central Gmail capture jobs', () => {
+    const messageId = '18c1abcdef123456';
+    const messageUrl = `https://mail.google.com/mail/u/0/#inbox/${messageId}`;
+
+    beforeEach(() => {
+      state.tabs = [{ id: 17, url: 'https://mail.google.com/mail/u/0/#inbox', title: 'Inbox - Gmail', active: true }];
+      state.page.url = 'https://mail.google.com/mail/u/0/#inbox';
+    });
+
+    it('navigates an existing Gmail tab, verifies the requested message id, and returns a CDP screenshot', async () => {
+      const messages = [];
+      await executeCentralCaptureJob(
+        { jobId: 'central-job-1', url: messageUrl, messageId },
+        (message) => messages.push(message),
+      );
+
+      const result = messages.find((message) => message.type === 'JOB_RESULT');
+      assert.deepEqual(state.calls.updatedTabs, [17]);
+      assert.deepEqual(state.calls.attachedTabs, [17]);
+      assert.equal(result.result.finalUrl, messageUrl);
+      assert.equal(result.result.dataUrl, 'data:image/png;base64,cG5n');
+      assert.ok(messages.some((message) => message.type === 'JOB_PROGRESS'));
+      assert.equal(state.calls.createdTabs, 0);
+    });
+
+    it('captures an already-open matching message without navigating the tab', async () => {
+      state.tabs[0].url = messageUrl;
+      state.page.url = messageUrl;
+      const messages = [];
+      await executeCentralCaptureJob(
+        { jobId: 'central-job-2', url: messageUrl, messageId },
+        (message) => messages.push(message),
+      );
+      assert.deepEqual(state.calls.updatedTabs, []);
+      assert.equal(messages.find((message) => message.type === 'JOB_RESULT').result.finalUrl, messageUrl);
+    });
+
+    it('rejects a job whose message id does not match its approved URL', async () => {
+      const messages = [];
+      await executeCentralCaptureJob(
+        { jobId: 'central-job-3', url: messageUrl, messageId: '18c1different123' },
+        (message) => messages.push(message),
+      );
+      assert.equal(messages.find((message) => message.type === 'JOB_RESULT').error.code, 'TARGET_MISMATCH');
+      assert.deepEqual(state.calls.updatedTabs, []);
+    });
+
+    it('reports a signed-out central Gmail profile without opening another login tab', async () => {
+      const signInUrl = 'https://accounts.google.com/v3/signin/identifier?service=mail&continue=https%3A%2F%2Fmail.google.com%2Fmail%2Fu%2F0%2F';
+      state.tabs = [{ id: 22, url: signInUrl, title: 'Sign in', active: true }];
+      state.page = { ...state.page, url: signInUrl, title: 'Sign in', hasPassword: true, hasEmail: true, gmailAppVisible: false };
+      const messages = [];
+      await executeCentralCaptureJob(
+        { jobId: 'central-job-4', url: messageUrl, messageId },
+        (message) => messages.push(message),
+      );
+      assert.equal(messages.find((message) => message.type === 'JOB_RESULT').error.code, 'GMAIL_AUTH_REQUIRED');
+      assert.equal(state.calls.createdTabs, 0);
+      assert.deepEqual(state.calls.updatedTabs, []);
+    });
+
+    it('reports when no existing Gmail tab is available', async () => {
+      state.tabs = [{ id: 2, url: 'http://localhost:5173/', title: 'App' }];
+      const messages = [];
+      await executeCentralCaptureJob(
+        { jobId: 'central-job-5', url: messageUrl, messageId },
+        (message) => messages.push(message),
+      );
+      assert.equal(messages.find((message) => message.type === 'JOB_RESULT').error.code, 'BROWSER_UNAVAILABLE');
+    });
+
+    it('returns a capture error and detaches CDP when screenshot capture fails', async () => {
+      state.calls.failScreenshot = true;
+      const messages = [];
+      await executeCentralCaptureJob(
+        { jobId: 'central-job-failure', url: messageUrl, messageId },
+        (message) => messages.push(message),
+      );
+      assert.equal(messages.find((message) => message.type === 'JOB_RESULT').error.code, 'CAPTURE_FAILED');
+      assert.deepEqual(state.calls.detachedTabs, [17]);
+    });
+
+    it('discards a screenshot if the Gmail tab changes messages during CDP capture', async () => {
+      state.tabs[0].url = messageUrl;
+      state.page.url = messageUrl;
+      state.calls.navigateDuringScreenshotTo = 'https://mail.google.com/mail/u/0/#inbox/18c1fedcba654321';
+      const messages = [];
+      await executeCentralCaptureJob(
+        { jobId: 'central-job-race', url: messageUrl, messageId },
+        (message) => messages.push(message),
+      );
+      assert.equal(messages.find((message) => message.type === 'JOB_RESULT').error.code, 'TARGET_MISMATCH');
+    });
+
+    it('connects to the loopback backend, authenticates, and returns a received capture job', async () => {
+      const originalWebSocket = globalThis.WebSocket;
+      const sockets = [];
+      class FakeWebSocket {
+        static OPEN = 1;
+        constructor(url) {
+          this.url = url;
+          this.readyState = 0;
+          this.listeners = new Map();
+          this.sent = [];
+          sockets.push(this);
+        }
+        addEventListener(type, listener) {
+          const listeners = this.listeners.get(type) || [];
+          listeners.push(listener);
+          this.listeners.set(type, listeners);
+        }
+        send(data) { this.sent.push(JSON.parse(data)); }
+        emit(type, event = {}) {
+          for (const listener of this.listeners.get(type) || []) listener(event);
+        }
+        close() {
+          this.readyState = 3;
+          this.emit('close');
+        }
+      }
+
+      globalThis.WebSocket = FakeWebSocket;
+      chromeMock.storage.local.get = async () => ({
+        bridgeUrl: 'ws://127.0.0.1:3002',
+        bridgeToken: 'central-bridge-token-that-is-long-enough',
+      });
+      connectCentralBridge();
+      await new Promise((resolve) => setImmediate(resolve));
+      const socket = sockets[0];
+      assert.equal(socket.url, 'ws://127.0.0.1:3002/');
+      socket.readyState = FakeWebSocket.OPEN;
+      socket.emit('open');
+      assert.deepEqual(socket.sent[0], {
+        type: 'AUTH',
+        token: 'central-bridge-token-that-is-long-enough',
+      });
+      socket.emit('message', { data: JSON.stringify({ type: 'BRIDGE_READY' }) });
+      assert.ok(socket.sent.some((message) => message.type === 'PING'));
+
+      const messageId = '18c1abcdef123456';
+      const jobUrl = `https://mail.google.com/mail/u/0/#inbox/${messageId}`;
+      socket.emit('message', { data: JSON.stringify({
+        type: 'CAPTURE_JOB',
+        jobId: 'ws-central-job',
+        url: jobUrl,
+        messageId,
+      }) });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const response = socket.sent.find((message) => message.type === 'JOB_RESULT');
+      assert.equal(response.jobId, 'ws-central-job');
+      assert.equal(response.result.finalUrl, jobUrl);
+
+      socket.close();
+      globalThis.WebSocket = originalWebSocket;
+      chromeMock.storage.local.get = async () => ({});
+    });
+  });
+
   it('matches and captures an already-open Gmail tab through CDP without creating a tab', async () => {
     const result = await handleMessage({ type: 'CAPTURE_URL', url: gmailUrl });
 

@@ -3,14 +3,18 @@ import cors from 'cors';
 import path from 'node:path';
 import { config } from './config/env.js';
 import { capturesRouter } from './routes/captures.js';
+import { centralCapturesRouter } from './routes/centralCaptures.js';
 import { apiLimiter } from './middleware/rateLimit.js';
 import { errorMiddleware } from './utils/errors.js';
 
 export function createApp() {
   const app = express();
-  app.set('trust proxy', 1);
-  app.use(cors({ origin: config.clientOrigin, credentials: false }));
-  app.use(express.json({ limit: '100kb' }));
+  app.set('trust proxy', false);
+  app.use(cors({
+    origin: (origin, callback) => callback(null, !origin || config.allowedFrontendOrigins.includes(origin)),
+    credentials: false,
+  }));
+  app.use(express.json({ limit: '10kb' }));
   app.use('/api', apiLimiter);
 
   app.get('/api/health', (_req, res) => {
@@ -18,6 +22,7 @@ export function createApp() {
   });
 
   app.use('/api/captures', capturesRouter);
+  app.use('/api', centralCapturesRouter);
 
   // serve screenshots statically only via controlled route; no public static dir exposure
 

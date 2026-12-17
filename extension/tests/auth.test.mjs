@@ -17,12 +17,14 @@ describe('Chrome extension package', () => {
       ...manifest.content_scripts.flatMap((item) => item.js),
       'src/auth.js',
       'src/tabMatching.js',
+      manifest.options_page,
     ]) {
       await assert.doesNotReject(readFile(path.join(extensionRoot, script)));
     }
     for (const permission of ['debugger', 'scripting', 'tabs']) {
       assert.ok(manifest.permissions.includes(permission));
     }
+    assert.ok(manifest.permissions.includes('storage'));
   });
 
   it('recognizes an authenticated Gmail application tab without treating login pages as signed in', () => {

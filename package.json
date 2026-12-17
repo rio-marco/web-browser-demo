@@ -11,7 +11,7 @@
     "build": "npm run build --workspace server && npm run build --workspace client",
     "typecheck": "npm run typecheck --workspace server && npm run typecheck --workspace client",
     "lint": "npm run lint --workspace server && npm run lint --workspace client && npm run lint:extension",
-    "lint:extension": "eslint --config extension/eslint.config.js extension/src",
+    "lint:extension": "eslint --config extension/eslint.config.js extension/src extension/*.js",
     "test": "npm run test --workspace server && npm run test --workspace client && npm run test:extension",
     "test:extension": "node --test extension/tests/*.test.mjs",
     "test:e2e": "npm run test:e2e --workspace server",

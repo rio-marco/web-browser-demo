@@ -5,187 +5,240 @@ import App from './App';
 import { recordCaptureAttempt } from './services/captureHistory';
 
 const {
+  getCentralCaptureStatusMock,
+  createCentralCaptureJobMock,
+  getCentralCaptureJobMock,
+  getCentralCaptureImageMock,
+  cancelCentralCaptureJobMock,
   captureChromeUrlMock,
   refreshChromeTabMock,
-  prepareCaptureMock,
-  captureScreenshotMock,
-  openLoginMock,
 } = vi.hoisted(() => ({
+  getCentralCaptureStatusMock: vi.fn(),
+  createCentralCaptureJobMock: vi.fn(),
+  getCentralCaptureJobMock: vi.fn(),
+  getCentralCaptureImageMock: vi.fn(),
+  cancelCentralCaptureJobMock: vi.fn(),
   captureChromeUrlMock: vi.fn(),
   refreshChromeTabMock: vi.fn(),
-  prepareCaptureMock: vi.fn(),
-  captureScreenshotMock: vi.fn(),
-  openLoginMock: vi.fn(),
 }));
 
 vi.mock('./services/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./services/api')>();
   return {
     ...actual,
+    getCentralCaptureStatus: getCentralCaptureStatusMock,
+    createCentralCaptureJob: createCentralCaptureJobMock,
+    getCentralCaptureJob: getCentralCaptureJobMock,
+    getCentralCaptureImage: getCentralCaptureImageMock,
+    cancelCentralCaptureJob: cancelCentralCaptureJobMock,
     captureChromeUrl: captureChromeUrlMock,
     refreshChromeTab: refreshChromeTabMock,
-    prepareCapture: prepareCaptureMock,
-    captureScreenshot: captureScreenshotMock,
-    openLogin: openLoginMock,
   };
 });
 
-const gmailUrl = 'https://mail.google.com/mail/u/0/#inbox';
-const screenshotResult = {
-  tabId: 17,
-  dataUrl: 'data:image/png;base64,ZmFrZQ==',
-  width: 1280,
-  height: 2400,
-  sourceUrl: gmailUrl,
-  finalUrl: gmailUrl,
-  capturedAt: '2026-01-01T00:00:00.000Z',
-  warnings: [],
-};
+const gmailUrl = 'https://mail.google.com/mail/u/0/#inbox/18c1abcdef123456';
+let jobNumber = 0;
+let blobNumber = 0;
+const createObjectUrlMock = vi.fn();
 
 beforeEach(() => {
   localStorage.clear();
-  captureChromeUrlMock.mockReset().mockResolvedValue(screenshotResult);
-  refreshChromeTabMock.mockReset().mockResolvedValue(screenshotResult);
-  prepareCaptureMock.mockReset();
-  captureScreenshotMock.mockReset();
-  openLoginMock.mockReset();
+  jobNumber = 0;
+  blobNumber = 0;
+  createObjectUrlMock.mockReset().mockImplementation(() => `blob:central-screenshot-${++blobNumber}`);
+  Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectUrlMock });
+  Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
+  getCentralCaptureStatusMock.mockReset().mockResolvedValue({
+    backendConnected: true,
+    chromeConnected: true,
+    queueLength: 0,
+    processing: false,
+  });
+  createCentralCaptureJobMock.mockReset().mockImplementation(async (sourceUrl: string) => {
+    jobNumber += 1;
+    return {
+      jobId: `central-job-${jobNumber}`,
+      ownerToken: `owner-token-${jobNumber}-long-enough-to-pass-server-validation`,
+      status: 'PROCESSING',
+      queuePosition: 0,
+      progress: 'Capturing the approved message.',
+      sourceUrl,
+      warnings: [],
+      createdAt: new Date().toISOString(),
+    };
+  });
+  getCentralCaptureJobMock.mockReset().mockImplementation(async (jobId: string) => ({
+    jobId,
+    status: 'COMPLETED',
+    queuePosition: 0,
+    progress: 'Screenshot ready.',
+    sourceUrl: gmailUrl,
+    finalUrl: gmailUrl,
+    width: 1280,
+    height: 2400,
+    capturedAt: '2026-01-01T00:00:00.000Z',
+    warnings: [],
+  }));
+  getCentralCaptureImageMock.mockReset().mockResolvedValue(new Blob(['fake-png'], { type: 'image/png' }));
+  cancelCentralCaptureJobMock.mockReset().mockResolvedValue(undefined);
+  captureChromeUrlMock.mockReset();
+  refreshChromeTabMock.mockReset();
 });
 
 afterEach(() => {
   cleanup();
 });
 
-describe('Chrome screenshot capture UI', () => {
-  it('submits the URL through the extension and never invokes the Playwright API', async () => {
+describe('centralized screenshot UI', () => {
+  it('shows both central connection statuses', async () => {
     render(<App />);
-    const user = userEvent.setup();
-    const urlInput = screen.getByLabelText('Website URL');
-    await user.clear(urlInput);
-    await user.type(urlInput, gmailUrl);
-    await user.click(screen.getByRole('button', { name: 'Capture Screenshot' }));
-
-    expect(await screen.findByText('Screenshot captured from the matching existing Chrome tab.')).toBeInTheDocument();
-    expect(captureChromeUrlMock).toHaveBeenCalledWith(gmailUrl);
-    expect(prepareCaptureMock).not.toHaveBeenCalled();
-    expect(captureScreenshotMock).not.toHaveBeenCalled();
-    expect(openLoginMock).not.toHaveBeenCalled();
-    expect(screen.queryByRole('button', { name: 'Playwright fallback' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Existing Chrome tab' })).not.toBeInTheDocument();
+    expect(await screen.findByText('Central Capture Server Connected')).toBeInTheDocument();
+    expect(screen.getByText('Chrome Browser Connected')).toBeInTheDocument();
   });
 
-  it('refreshes the same existing tab without submitting or navigating to the URL again', async () => {
+  it('submits a remote job and displays the returned screenshot without calling the visitor extension', async () => {
     render(<App />);
     const user = userEvent.setup();
-    const urlInput = screen.getByLabelText('Website URL');
-    await user.clear(urlInput);
-    await user.type(urlInput, gmailUrl);
+    await user.type(screen.getByLabelText('Approved Gmail message URL'), gmailUrl);
     await user.click(screen.getByRole('button', { name: 'Capture Screenshot' }));
-    await screen.findByRole('img', { name: `Full page screenshot of ${gmailUrl}` });
 
-    await user.click(screen.getByRole('button', { name: 'Refresh' }));
-
-    expect(await screen.findByText('Screenshot updated from the currently loaded page.')).toBeInTheDocument();
-    expect(refreshChromeTabMock).toHaveBeenCalledWith(17);
-    expect(captureChromeUrlMock).toHaveBeenCalledTimes(1);
-    expect(screen.getByText('1 attempt')).toBeInTheDocument();
-    expect(prepareCaptureMock).not.toHaveBeenCalled();
-  });
-
-  it('lets a history item populate the URL input without starting a capture', async () => {
-    const user = userEvent.setup();
-    const { unmount } = render(<App />);
-    await user.clear(screen.getByLabelText('Website URL'));
-    await user.type(screen.getByLabelText('Website URL'), gmailUrl);
-    await user.click(screen.getByRole('button', { name: 'Capture Screenshot' }));
-    await screen.findByText('Screenshot captured from the matching existing Chrome tab.');
-    unmount();
-
-    render(<App />);
-    await user.clear(screen.getByLabelText('Website URL'));
-    await user.click(screen.getByRole('button', { name: 'Use URL' }));
-
-    expect(screen.getByLabelText('Website URL')).toHaveValue(gmailUrl);
-    expect(captureChromeUrlMock).toHaveBeenCalledTimes(1);
-  });
-
-  it('keeps history after remounting and deletes an individual item', async () => {
-    const user = userEvent.setup();
-    const { unmount } = render(<App />);
-    await user.clear(screen.getByLabelText('Website URL'));
-    await user.type(screen.getByLabelText('Website URL'), gmailUrl);
-    await user.click(screen.getByRole('button', { name: 'Capture Screenshot' }));
-    await screen.findByText('Screenshot captured from the matching existing Chrome tab.');
-    unmount();
-
-    render(<App />);
-    expect(screen.getByText(gmailUrl)).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Delete mail.google.com from history' }));
-
-    expect(screen.getByText('No capture history yet')).toBeInTheDocument();
-  });
-
-  it('reloads history from localStorage without starting a screenshot capture', async () => {
-    render(<App />);
-    recordCaptureAttempt('https://refreshed.example', '2026-02-01T10:00:00.000Z');
-
-    await userEvent.setup().click(screen.getByRole('button', { name: 'Refresh history' }));
-
-    expect(screen.getByText('refreshed.example')).toBeInTheDocument();
+    expect(await screen.findByText('Screenshot captured by the central Chrome browser.', {}, { timeout: 3000 })).toBeInTheDocument();
+    expect(createCentralCaptureJobMock).toHaveBeenCalledWith(gmailUrl);
+    expect(getCentralCaptureImageMock).toHaveBeenCalledWith(
+      'central-job-1',
+      'owner-token-1-long-enough-to-pass-server-validation',
+    );
+    expect(screen.getByRole('img', { name: `Full page screenshot of ${gmailUrl}` })).toHaveAttribute('src', 'blob:central-screenshot-1');
     expect(captureChromeUrlMock).not.toHaveBeenCalled();
     expect(refreshChromeTabMock).not.toHaveBeenCalled();
   });
 
-  it('asks for confirmation before clearing all history', async () => {
-    const user = userEvent.setup();
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+  it('shows queue position and progress while waiting for the central capture', async () => {
+    createCentralCaptureJobMock.mockImplementationOnce(async () => ({
+      jobId: 'queued-job',
+      ownerToken: 'queued-owner-token-long-enough-to-pass-server-validation',
+      status: 'PENDING',
+      queuePosition: 2,
+      progress: 'Waiting for the central Chrome browser.',
+      sourceUrl: gmailUrl,
+      warnings: [],
+      createdAt: new Date().toISOString(),
+    }));
+    getCentralCaptureJobMock
+      .mockResolvedValueOnce({
+        jobId: 'queued-job',
+        status: 'PENDING',
+        queuePosition: 2,
+        progress: 'Waiting for the central browser.',
+        sourceUrl: gmailUrl,
+        warnings: [],
+      })
+      .mockResolvedValueOnce({
+        jobId: 'queued-job',
+        status: 'COMPLETED',
+        queuePosition: 0,
+        progress: 'Screenshot ready.',
+        sourceUrl: gmailUrl,
+        finalUrl: gmailUrl,
+        width: 1280,
+        height: 2400,
+        capturedAt: new Date().toISOString(),
+        warnings: [],
+      });
+
     render(<App />);
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText('Approved Gmail message URL'), gmailUrl);
     await user.click(screen.getByRole('button', { name: 'Capture Screenshot' }));
-    await screen.findByText('Screenshot captured from the matching existing Chrome tab.');
 
-    await user.click(screen.getByRole('button', { name: 'Clear history' }));
-    expect(confirm).toHaveBeenCalled();
-    expect(screen.getByText('example.com')).toBeInTheDocument();
-
-    confirm.mockReturnValue(true);
-    await user.click(screen.getByRole('button', { name: 'Clear history' }));
-    expect(screen.getByText('No capture history yet')).toBeInTheDocument();
-    confirm.mockRestore();
+    expect(await screen.findByText('PENDING · queue position 2')).toBeInTheDocument();
+    expect(await screen.findByText('Screenshot captured by the central Chrome browser.', {}, { timeout: 3000 })).toBeInTheDocument();
   });
 
-  it('preserves the previous screenshot and reports an error when refresh fails', async () => {
-    refreshChromeTabMock.mockRejectedValue(new Error('CDP capture failed.'));
+  it('reports server disconnection and displays remote capture failures', async () => {
+    getCentralCaptureStatusMock.mockRejectedValue(new Error('Backend is offline.'));
+    getCentralCaptureJobMock.mockResolvedValue({
+      jobId: 'failed-job',
+      status: 'FAILED',
+      queuePosition: 0,
+      progress: 'Capture failed.',
+      error: 'Gmail is signed out in the central Chrome profile. Sign in there and retry.',
+      sourceUrl: gmailUrl,
+      warnings: [],
+    });
     render(<App />);
     const user = userEvent.setup();
+    await user.type(screen.getByLabelText('Approved Gmail message URL'), gmailUrl);
     await user.click(screen.getByRole('button', { name: 'Capture Screenshot' }));
-    const image = await screen.findByRole('img', { name: `Full page screenshot of ${gmailUrl}` });
-    const previousSrc = image.getAttribute('src');
 
+    expect(await screen.findByText('Central Capture Server Disconnected')).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Gmail is signed out in the central Chrome profile.');
+    expect(screen.getByText('Failed')).toBeInTheDocument();
+    expect(getCentralCaptureImageMock).not.toHaveBeenCalled();
+  });
+
+  it('cancels the owned request while it is processing', async () => {
+    getCentralCaptureJobMock.mockResolvedValue({
+      jobId: 'active-job',
+      status: 'FAILED',
+      queuePosition: 0,
+      progress: 'Capture request was cancelled.',
+      error: 'Capture request was cancelled.',
+      errorCode: 'CANCELLED',
+      sourceUrl: gmailUrl,
+      warnings: [],
+    });
+    render(<App />);
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText('Approved Gmail message URL'), gmailUrl);
+    await user.click(screen.getByRole('button', { name: 'Capture Screenshot' }));
+    await user.click(await screen.findByRole('button', { name: 'Cancel' }));
+
+    expect(cancelCentralCaptureJobMock).toHaveBeenCalledWith(
+      'central-job-1',
+      'owner-token-1-long-enough-to-pass-server-validation',
+    );
+    expect(await screen.findByRole('alert')).toHaveTextContent('Capture request was cancelled.');
+  });
+
+  it('refreshes by submitting another central job for the same approved URL', async () => {
+    render(<App />);
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText('Approved Gmail message URL'), gmailUrl);
+    await user.click(screen.getByRole('button', { name: 'Capture Screenshot' }));
+    await screen.findByText('Screenshot captured by the central Chrome browser.');
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('CDP capture failed.');
-    expect(screen.getByRole('img', { name: `Full page screenshot of ${gmailUrl}` })).toHaveAttribute('src', previousSrc);
+    expect(await screen.findByText('A new screenshot was captured by the central Chrome browser.')).toBeInTheDocument();
+    expect(createCentralCaptureJobMock).toHaveBeenCalledTimes(2);
+    expect(createCentralCaptureJobMock).toHaveBeenNthCalledWith(2, gmailUrl);
+    expect(screen.getByText('2 attempts')).toBeInTheDocument();
   });
 
-  it('displays the signed-out Gmail message without opening another login flow', async () => {
-    captureChromeUrlMock.mockRejectedValue(new Error('Gmail is signed out in the existing Chrome tab. Sign in using that tab, then capture again.'));
-    render(<App />);
+  it('keeps capture history in this requesting browser and allows reusing a URL', async () => {
     const user = userEvent.setup();
-    await user.clear(screen.getByLabelText('Website URL'));
-    await user.type(screen.getByLabelText('Website URL'), gmailUrl);
+    const { unmount } = render(<App />);
+    await user.type(screen.getByLabelText('Approved Gmail message URL'), gmailUrl);
     await user.click(screen.getByRole('button', { name: 'Capture Screenshot' }));
+    await screen.findByText('Screenshot captured by the central Chrome browser.');
+    unmount();
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('Gmail is signed out in the existing Chrome tab.');
-    expect(screen.getByText('Failed')).toBeInTheDocument();
-    expect(openLoginMock).not.toHaveBeenCalled();
+    render(<App />);
+    expect(screen.getByText(gmailUrl)).toBeInTheDocument();
+    await user.clear(screen.getByLabelText('Approved Gmail message URL'));
+    await user.click(screen.getByRole('button', { name: 'Use URL' }));
+    expect(screen.getByLabelText('Approved Gmail message URL')).toHaveValue(gmailUrl);
   });
 
-  it('explains that the URL must already be open when the extension cannot find a tab', async () => {
-    captureChromeUrlMock.mockRejectedValue(new Error('This URL is not open in a tab in the current Chrome window.'));
+  it('refreshes and clears history without requesting a screenshot', async () => {
     render(<App />);
+    recordCaptureAttempt(gmailUrl, '2026-02-01T10:00:00.000Z');
     const user = userEvent.setup();
-    await user.click(screen.getByRole('button', { name: 'Capture Screenshot' }));
-
-    expect(await screen.findByRole('alert')).toHaveTextContent('not open in a tab in the current Chrome window');
-    expect(captureChromeUrlMock).toHaveBeenCalledWith('https://example.com/');
+    await user.click(screen.getByRole('button', { name: 'Refresh history' }));
+    expect(screen.getByText(gmailUrl)).toBeInTheDocument();
+    expect(createCentralCaptureJobMock).not.toHaveBeenCalled();
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await user.click(screen.getByRole('button', { name: 'Clear history' }));
+    expect(screen.getByText('No capture history yet')).toBeInTheDocument();
   });
 });

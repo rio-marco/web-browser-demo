@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Central capture connection</title>
+    <style>
+      body { color: #202124; font: 14px Arial, sans-serif; margin: 32px; max-width: 560px; }
+      label { display: block; font-weight: 600; margin: 18px 0 6px; }
+      input { box-sizing: border-box; padding: 9px; width: 100%; }
+      button { margin-top: 20px; padding: 9px 16px; }
+      #status { min-height: 20px; margin-top: 14px; }
+    </style>
+  </head>
+  <body>
+    <h1>Central capture connection</h1>
+    <p>Connect this extension to the private loopback bridge on the central PC. Never use a public host here.</p>
+    <form id="settings-form">
+      <label for="bridge-url">Local bridge URL</label>
+      <input id="bridge-url" type="url" required value="ws://127.0.0.1:3002">
+      <label for="bridge-token">Bridge authentication token</label>
+      <input id="bridge-token" type="password" minlength="32" required autocomplete="off">
+      <button type="submit">Save and connect</button>
+    </form>
+    <div id="status" role="status"></div>
+    <script src="options.js"></script>
+  </body>
+</html>

@@ -25,6 +25,7 @@ async function inspectPage() {
     hasPassword: Boolean(document.querySelector('input[type="password"]')),
     hasEmail: Boolean(document.querySelector('input[type="email"], input[name*="email" i]')),
     gmailAppVisible: Boolean(document.querySelector('[gh="tl"], [role="main"]')),
+    gmailMessageVisible: Boolean(document.querySelector('.adn, [data-legacy-message-id], [data-message-id]')),
     text: document.body?.innerText?.slice(0, 4000) || '',
   };
 }
@@ -38,10 +39,10 @@ async function getPageInfo(tabId) {
   return results[0].result;
 }
 
-async function preparePage(tabId) {
+async function preparePage(tabId, { skipExpansion = false } = {}) {
   const results = await chrome.scripting.executeScript({
     target: { tabId },
-    func: async () => {
+    func: async (skipExpansion) => {
       const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       const dangerous = /delete|remove|cancel|close|sign out|log out|logout|submit|send|pay|purchase|buy|checkout|confirm|approve|reject|decline|unsubscribe/i;
       const expandish = /expand|show more|details|open|view more|see more|read more|disclosure|accordion|toggle/i;
@@ -65,7 +66,7 @@ async function preparePage(tabId) {
         return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
       };
 
-      for (const details of Array.from(document.querySelectorAll('details:not([open])')).slice(0, maxExpandAttempts)) {
+      for (const details of (skipExpansion ? [] : Array.from(document.querySelectorAll('details:not([open])')).slice(0, maxExpandAttempts))) {
         const label = labelOf(details.querySelector('summary') || details);
         if (!dangerous.test(label)) {
           details.open = true;
@@ -73,7 +74,7 @@ async function preparePage(tabId) {
         }
       }
 
-      for (const element of Array.from(document.querySelectorAll(selectors))) {
+      for (const element of (skipExpansion ? [] : Array.from(document.querySelectorAll(selectors)))) {
         if (expanded >= maxExpandAttempts) break;
         if (!(element instanceof HTMLElement) || !isVisible(element) || element.isContentEditable) continue;
         if (element.closest('input, textarea, select, form [type="submit"]')) continue;
@@ -163,11 +164,220 @@ async function preparePage(tabId) {
         expanded,
       };
     },
+    args: [skipExpansion],
   });
 
   const result = results[0]?.result;
   if (!result?.width || !result?.height) throw new Error('Could not determine the selected page dimensions.');
   return result;
+}
+
+function parseApprovedGmailUrl(rawUrl) {
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    throw new Error('The central server sent an invalid Gmail URL.');
+  }
+  const match = /^#(?:inbox|all|sent|starred|important|drafts|spam|trash)\/([A-Za-z0-9_-]{8,})$/.exec(url.hash);
+  if (
+    url.protocol !== 'https:'
+    || url.hostname !== 'mail.google.com'
+    || url.port
+    || url.username
+    || url.password
+    || url.search
+    || !/^\/mail\/u\/\d+\/?$/.test(url.pathname)
+    || !match
+  ) {
+    throw new Error('The central server sent a URL outside the approved Gmail message format.');
+  }
+  url.pathname = `${url.pathname.replace(/\/+$/, '')}/`;
+  return { url: url.href, accountPath: url.pathname, messageId: match[1] };
+}
+
+function isMailSignInUrl(rawUrl) {
+  try {
+    const url = new URL(rawUrl);
+    return url.hostname === 'accounts.google.com'
+      && (url.searchParams.get('service') === 'mail' || (url.searchParams.get('continue') || '').includes('mail.google.com'));
+  } catch {
+    return false;
+  }
+}
+
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function findCentralGmailTab(target) {
+  const tabs = await chrome.tabs.query({});
+  const gmailTabs = tabs.filter((tab) => {
+    try {
+      const url = new URL(tab.url || '');
+      return url.hostname === 'mail.google.com' && url.pathname === target.accountPath;
+    } catch {
+      return false;
+    }
+  });
+  const exactTab = gmailTabs.find((tab) => {
+    try {
+      return new URL(tab.url).href === target.url;
+    } catch {
+      return false;
+    }
+  });
+  if (exactTab) return exactTab;
+  if (gmailTabs.length) return gmailTabs.find((tab) => tab.active) || gmailTabs[0];
+
+  const signInTab = tabs.find((tab) => isMailSignInUrl(tab.url || ''));
+  if (signInTab) return signInTab;
+  const anyGmailTab = tabs.find((tab) => {
+    try {
+      return new URL(tab.url || '').hostname === 'mail.google.com';
+    } catch {
+      return false;
+    }
+  });
+  return anyGmailTab;
+}
+
+async function waitForApprovedMessage(tabId, target, jobId, reportProgress) {
+  const deadline = Date.now() + 60000;
+  while (Date.now() < deadline) {
+    if (cancelledJobs.has(jobId)) {
+      const error = new Error('Capture request was cancelled.');
+      error.code = 'CANCELLED';
+      throw error;
+    }
+    let tab;
+    try {
+      tab = await chrome.tabs.get(tabId);
+      if (isMailSignInUrl(tab.url || '')) {
+        const error = new Error('Gmail is signed out in the central Chrome profile.');
+        error.code = 'GMAIL_AUTH_REQUIRED';
+        throw error;
+      }
+      const page = await getPageInfo(tabId);
+      const auth = getGmailAuthenticationStatus(page);
+      if (auth === 'not-authenticated') {
+        const error = new Error('Gmail is signed out in the central Chrome profile.');
+        error.code = 'GMAIL_AUTH_REQUIRED';
+        throw error;
+      }
+      if (auth === 'authenticated') {
+        const pageUrl = new URL(page.url);
+        const match = /^#(?:inbox|all|sent|starred|important|drafts|spam|trash)\/([A-Za-z0-9_-]{8,})$/.exec(pageUrl.hash);
+        if (match?.[1] === target.messageId && page.gmailMessageVisible) return page;
+      }
+    } catch (error) {
+      if (error?.code === 'GMAIL_AUTH_REQUIRED' || error?.code === 'CANCELLED') throw error;
+    }
+    reportProgress('Waiting for Gmail to display the approved message.');
+    await wait(700);
+  }
+  const error = new Error('Timed out waiting for Gmail to display the approved message.');
+  error.code = 'TARGET_MISMATCH';
+  throw error;
+}
+
+async function captureCentralGmailJob(job, reportProgress) {
+  const target = parseApprovedGmailUrl(job.url);
+  if (job.messageId !== target.messageId) {
+    const error = new Error('The approved message identifier did not match the URL.');
+    error.code = 'TARGET_MISMATCH';
+    throw error;
+  }
+
+  let tab = await findCentralGmailTab(target);
+  if (!tab || !Number.isInteger(tab.id)) {
+    const error = new Error('No existing Gmail tab is open in the central Chrome profile. Open Gmail and sign in there; no login browser will be opened.');
+    error.code = 'BROWSER_UNAVAILABLE';
+    throw error;
+  }
+
+  let pageInfo;
+  try {
+    pageInfo = await getPageInfo(tab.id);
+  } catch {
+    pageInfo = undefined;
+  }
+  const authStatus = pageInfo ? getGmailAuthenticationStatus(pageInfo) : null;
+  if (authStatus === 'not-authenticated' || isMailSignInUrl(tab.url || '')) {
+    const error = new Error('Gmail is signed out in the central Chrome profile.');
+    error.code = 'GMAIL_AUTH_REQUIRED';
+    throw error;
+  }
+  if (cancelledJobs.has(job.jobId)) {
+    const error = new Error('Capture request was cancelled.');
+    error.code = 'CANCELLED';
+    throw error;
+  }
+
+  if (new URL(tab.url || '').href !== target.url) {
+    reportProgress('Navigating an existing Gmail tab to the approved message.');
+    tab = await chrome.tabs.update(tab.id, { url: target.url });
+  }
+
+  reportProgress('Waiting for the approved Gmail message to load.');
+  const verifiedPage = await waitForApprovedMessage(tab.id, target, job.jobId, reportProgress);
+  if (!verifiedPage.gmailAppVisible || !verifiedPage.gmailMessageVisible) {
+    const error = new Error('Gmail did not display its authenticated message view.');
+    error.code = 'TARGET_MISMATCH';
+    throw error;
+  }
+  if (cancelledJobs.has(job.jobId)) {
+    const error = new Error('Capture request was cancelled.');
+    error.code = 'CANCELLED';
+    throw error;
+  }
+
+  reportProgress('Preparing Gmail content and images for capture.');
+  const prepared = await preparePage(tab.id, { skipExpansion: true });
+  const currentTab = await chrome.tabs.get(tab.id);
+  const currentUrl = new URL(currentTab.url || '');
+  const currentId = /^#(?:inbox|all|sent|starred|important|drafts|spam|trash)\/([A-Za-z0-9_-]{8,})$/.exec(currentUrl.hash)?.[1];
+  const currentPage = await getPageInfo(tab.id);
+  if (
+    currentUrl.hostname !== 'mail.google.com'
+    || currentId !== target.messageId
+    || !currentPage.gmailAppVisible
+    || !currentPage.gmailMessageVisible
+  ) {
+    const error = new Error('Gmail navigated away from the approved message.');
+    error.code = 'TARGET_MISMATCH';
+    throw error;
+  }
+  if (cancelledJobs.has(job.jobId)) {
+    const error = new Error('Capture request was cancelled.');
+    error.code = 'CANCELLED';
+    throw error;
+  }
+
+  reportProgress('Capturing the approved Gmail message.');
+  const screenshot = await captureWithDevTools(tab.id, prepared.width, prepared.height);
+  const finalTab = await chrome.tabs.get(tab.id);
+  const finalUrl = new URL(finalTab.url || '');
+  const finalPage = await getPageInfo(tab.id);
+  const finalMessageId = /^#(?:inbox|all|sent|starred|important|drafts|spam|trash)\/([A-Za-z0-9_-]{8,})$/.exec(finalUrl.hash)?.[1];
+  if (
+    finalUrl.hostname !== 'mail.google.com'
+    || finalMessageId !== target.messageId
+    || !finalPage.gmailAppVisible
+    || !finalPage.gmailMessageVisible
+  ) {
+    const error = new Error('Gmail changed away from the approved message during capture.');
+    error.code = 'TARGET_MISMATCH';
+    throw error;
+  }
+  return {
+    dataUrl: `data:image/png;base64,${screenshot.data}`,
+    width: screenshot.width,
+    height: screenshot.height,
+    finalUrl: finalUrl.href,
+    capturedAt: new Date().toISOString(),
+    warnings: prepared.warnings,
+  };
 }
 
 async function captureWithDevTools(tabId, width, height) {
@@ -227,18 +437,117 @@ async function captureTab(tabId, sourceUrl) {
 }
 
 export async function handleMessage(message) {
+  if (message.type === 'PING') return { ready: true };
   if (message.type === 'CAPTURE_URL') {
     if (typeof message.url !== 'string') throw new Error('Enter a website URL to capture.');
-    const tabs = await chrome.tabs.query({ currentWindow: true });
-    const tab = findMatchingTab(tabs, message.url);
-    return captureTab(tab.id, new URL(message.url).href);
+    return enqueueCapture(async () => {
+      const tabs = await chrome.tabs.query({ currentWindow: true });
+      const tab = findMatchingTab(tabs, message.url);
+      return captureTab(tab.id, new URL(message.url).href);
+    });
   }
   if (message.type === 'REFRESH_TAB') {
     if (!Number.isInteger(message.tabId)) throw new Error('The screenshot tab is no longer available.');
-    const tab = await chrome.tabs.get(message.tabId);
-    return captureTab(tab.id, tab.url);
+    return enqueueCapture(async () => {
+      const tab = await chrome.tabs.get(message.tabId);
+      return captureTab(tab.id, tab.url);
+    });
   }
   throw new Error('Unsupported extension request.');
+}
+
+const cancelledJobs = new Set();
+let centralSocket;
+let captureQueue = Promise.resolve();
+
+function enqueueCapture(task) {
+  const taskResult = captureQueue.then(task, task);
+  captureQueue = taskResult.catch(() => {});
+  return taskResult;
+}
+
+export async function executeCentralCaptureJob(job, sendMessage) {
+  const reportProgress = (progress) => sendMessage({ type: 'JOB_PROGRESS', jobId: job.jobId, progress });
+  if (cancelledJobs.has(job.jobId)) {
+    cancelledJobs.delete(job.jobId);
+    sendMessage({ type: 'JOB_RESULT', jobId: job.jobId, error: { code: 'CANCELLED' } });
+    return;
+  }
+  try {
+    const result = await captureCentralGmailJob(job, reportProgress);
+    if (cancelledJobs.has(job.jobId)) {
+      sendMessage({ type: 'JOB_RESULT', jobId: job.jobId, error: { code: 'CANCELLED' } });
+    } else {
+      sendMessage({ type: 'JOB_RESULT', jobId: job.jobId, result });
+    }
+  } catch (error) {
+    sendMessage({
+      type: 'JOB_RESULT',
+      jobId: job.jobId,
+      error: { code: error?.code || 'CAPTURE_FAILED' },
+    });
+  } finally {
+    cancelledJobs.delete(job.jobId);
+  }
+}
+
+export function handleBridgeMessage(message, sendMessage) {
+  if (message.type === 'CANCEL_JOB' && typeof message.jobId === 'string') {
+    cancelledJobs.add(message.jobId);
+    return;
+  }
+  if (message.type !== 'CAPTURE_JOB' || typeof message.jobId !== 'string') return;
+  enqueueCapture(() => executeCentralCaptureJob(message, sendMessage));
+}
+
+export function connectCentralBridge() {
+  if (typeof chrome === 'undefined' || !chrome.storage?.local || centralSocket) return;
+  chrome.storage.local.get(['bridgeUrl', 'bridgeToken']).then(({ bridgeUrl, bridgeToken }) => {
+    if (!bridgeUrl || !bridgeToken || centralSocket) return;
+    let parsed;
+    try {
+      parsed = new URL(bridgeUrl);
+    } catch {
+      return;
+    }
+    if (!['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname) || !['ws:', 'wss:'].includes(parsed.protocol)) return;
+
+    const socket = new WebSocket(parsed.href);
+    centralSocket = socket;
+    let heartbeat;
+    socket.addEventListener('open', () => {
+      socket.send(JSON.stringify({ type: 'AUTH', token: bridgeToken }));
+      heartbeat = setInterval(() => {
+        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'PING' }));
+      }, 20000);
+    });
+    socket.addEventListener('message', (event) => {
+      let message;
+      try {
+        message = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (message.type === 'BRIDGE_READY') {
+        socket.send(JSON.stringify({ type: 'PING' }));
+        return;
+      }
+      if (message.type === 'PONG') return;
+      handleBridgeMessage(message, (outgoing) => {
+        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(outgoing));
+      });
+    });
+    socket.addEventListener('close', () => {
+      clearInterval(heartbeat);
+      if (centralSocket === socket) centralSocket = undefined;
+      const reconnectTimer = setTimeout(connectCentralBridge, 3000);
+      reconnectTimer.unref?.();
+    });
+    socket.addEventListener('error', () => socket.close());
+  }).catch(() => {
+    const reconnectTimer = setTimeout(connectCentralBridge, 3000);
+    reconnectTimer.unref?.();
+  });
 }
 
 chrome.runtime.onMessage.addListener((message, sender) => {
@@ -261,3 +570,16 @@ chrome.runtime.onMessage.addListener((message, sender) => {
     }),
   );
 });
+
+if (typeof chrome !== 'undefined') {
+  chrome.runtime.onStartup?.addListener(connectCentralBridge);
+  chrome.runtime.onInstalled?.addListener(connectCentralBridge);
+  chrome.storage?.onChanged?.addListener((changes, area) => {
+    if (area === 'local' && (changes.bridgeUrl || changes.bridgeToken)) {
+      centralSocket?.close();
+      centralSocket = undefined;
+      connectCentralBridge();
+    }
+  });
+  connectCentralBridge();
+}

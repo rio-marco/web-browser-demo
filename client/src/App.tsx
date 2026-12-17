@@ -1,8 +1,14 @@
-import { useState, type FormEvent } from 'react';
-import { AlertTriangle, Camera, Globe, Loader2, RefreshCw } from 'lucide-react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { AlertTriangle, Camera, Globe, Loader2, RefreshCw, X } from 'lucide-react';
 import { CaptureHistory } from './components/CaptureHistory';
 import { ScreenshotPreview } from './components/ScreenshotPreview';
-import { captureChromeUrl, refreshChromeTab } from './services/api';
+import {
+  cancelCentralCaptureJob,
+  createCentralCaptureJob,
+  getCentralCaptureImage,
+  getCentralCaptureJob,
+  getCentralCaptureStatus,
+} from './services/api';
 import {
   clearCaptureHistory,
   deleteCaptureHistoryEntry,
@@ -11,33 +17,123 @@ import {
   recordCaptureAttempt,
   updateCaptureHistoryStatus,
 } from './services/captureHistory';
-import type { ChromeCaptureResult, ScreenshotMeta } from './types';
+import type { CentralCaptureJob, CentralCaptureStatus, ScreenshotMeta } from './types';
 import { validateHttpUrl } from './utils/url';
 
 type CapturePhase = 'idle' | 'capturing' | 'refreshing' | 'result' | 'failed';
 
-function toScreenshotMeta(result: ChromeCaptureResult): ScreenshotMeta {
-  return {
-    captureId: `chrome-tab-${result.tabId}`,
-    screenshotUrl: result.dataUrl,
-    width: result.width,
-    height: result.height,
-    capturedAt: result.capturedAt,
-    finalUrl: result.finalUrl,
-    sourceUrl: result.sourceUrl,
-    warnings: result.warnings,
-  };
-}
+const initialConnectionStatus: CentralCaptureStatus = {
+  backendConnected: false,
+  chromeConnected: false,
+  queueLength: 0,
+  processing: false,
+};
+
+const wait = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
 
 export default function App() {
   const [url, setUrl] = useState('');
   const [phase, setPhase] = useState<CapturePhase>('idle');
   const [screenshot, setScreenshot] = useState<ScreenshotMeta | null>(null);
-  const [screenshotTabId, setScreenshotTabId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [history, setHistory] = useState(loadCaptureHistory);
+  const [connection, setConnection] = useState(initialConnectionStatus);
+  const [job, setJob] = useState<CentralCaptureJob | null>(null);
+  const ownerToken = useRef<string | null>(null);
+  const activeJobId = useRef<string | null>(null);
   const isBusy = phase === 'capturing' || phase === 'refreshing';
+
+  useEffect(() => {
+    let active = true;
+    const refreshStatus = async () => {
+      try {
+        const status = await getCentralCaptureStatus();
+        if (active) setConnection(status);
+      } catch {
+        if (active) setConnection(initialConnectionStatus);
+      }
+    };
+    void refreshStatus();
+    const interval = window.setInterval(() => void refreshStatus(), 3000);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
+  }, []);
+
+  useEffect(() => () => {
+    if (screenshot?.screenshotUrl.startsWith('blob:')) URL.revokeObjectURL(screenshot.screenshotUrl);
+  }, [screenshot]);
+
+  const runCapture = async (captureUrl: string, refreshing = false) => {
+    setUrl(captureUrl);
+    setError(null);
+    setNotice(null);
+    ownerToken.current = null;
+    activeJobId.current = null;
+    setJob(null);
+    try {
+      setHistory(recordCaptureAttempt(captureUrl));
+    } catch (historyError: unknown) {
+      setError(historyError instanceof Error ? `Could not save capture history: ${historyError.message}` : 'Could not save capture history.');
+      return;
+    }
+
+    setPhase(refreshing ? 'refreshing' : 'capturing');
+    let captureJob: CentralCaptureJob | undefined;
+    try {
+      captureJob = await createCentralCaptureJob(captureUrl);
+      if (!captureJob.ownerToken) throw new Error('The server did not return this request’s private job access token.');
+      ownerToken.current = captureJob.ownerToken;
+      activeJobId.current = captureJob.jobId;
+      setJob(captureJob);
+      let latest = captureJob;
+      while (latest.status === 'PENDING' || latest.status === 'PROCESSING') {
+        await wait(800);
+        latest = await getCentralCaptureJob(captureJob.jobId, captureJob.ownerToken);
+        setJob(latest);
+      }
+      if (latest.status !== 'COMPLETED') {
+        throw new Error(latest.error || 'The central capture request failed.');
+      }
+
+      const image = await getCentralCaptureImage(captureJob.jobId, captureJob.ownerToken);
+      const screenshotUrl = URL.createObjectURL(image);
+      setScreenshot({
+        captureId: captureJob.jobId,
+        screenshotUrl,
+        width: latest.width || 0,
+        height: latest.height || 0,
+        capturedAt: latest.capturedAt || new Date().toISOString(),
+        finalUrl: latest.finalUrl || captureUrl,
+        sourceUrl: latest.sourceUrl,
+        warnings: latest.warnings,
+      });
+      setPhase('result');
+      try {
+        setHistory(updateCaptureHistoryStatus(captureUrl, 'success'));
+        setNotice(refreshing
+          ? 'A new screenshot was captured by the central Chrome browser.'
+          : 'Screenshot captured by the central Chrome browser.');
+      } catch (historyError: unknown) {
+        setError(historyError instanceof Error ? `Screenshot captured, but history could not be updated: ${historyError.message}` : 'Screenshot captured, but history could not be updated.');
+      }
+    } catch (captureError: unknown) {
+      setPhase(screenshot ? 'result' : 'failed');
+      const captureMessage = captureError instanceof Error ? captureError.message : 'Central screenshot capture failed.';
+      try {
+        setHistory(updateCaptureHistoryStatus(captureUrl, 'failed'));
+        setError(captureMessage);
+      } catch (historyError: unknown) {
+        const historyMessage = historyError instanceof Error ? historyError.message : 'Capture history could not be updated.';
+        setError(`${captureMessage} History update failed: ${historyMessage}`);
+      }
+    } finally {
+      ownerToken.current = null;
+      activeJobId.current = null;
+    }
+  };
 
   const handleCapture = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -47,54 +143,22 @@ export default function App() {
       setNotice(null);
       return;
     }
-
-    setUrl(validated.value);
-    setError(null);
-    setNotice(null);
-    try {
-      setHistory(recordCaptureAttempt(validated.value));
-    } catch (historyError: unknown) {
-      setError(historyError instanceof Error ? `Could not save capture history: ${historyError.message}` : 'Could not save capture history.');
-      return;
-    }
-    setPhase('capturing');
-    try {
-      const result = await captureChromeUrl(validated.value);
-      setScreenshot(toScreenshotMeta(result));
-      setScreenshotTabId(result.tabId);
-      setPhase('result');
-      try {
-        setHistory(updateCaptureHistoryStatus(validated.value, 'success'));
-        setNotice('Screenshot captured from the matching existing Chrome tab.');
-      } catch (historyError: unknown) {
-        setError(historyError instanceof Error ? `Screenshot captured, but history could not be updated: ${historyError.message}` : 'Screenshot captured, but history could not be updated.');
-      }
-    } catch (captureError: unknown) {
-      setPhase(screenshot ? 'result' : 'failed');
-      const captureMessage = captureError instanceof Error ? captureError.message : 'Chrome tab capture failed.';
-      try {
-        setHistory(updateCaptureHistoryStatus(validated.value, 'failed'));
-        setError(captureMessage);
-      } catch (historyError: unknown) {
-        const historyMessage = historyError instanceof Error ? historyError.message : 'Capture history could not be updated.';
-        setError(`${captureMessage} History update failed: ${historyMessage}`);
-      }
-    }
+    await runCapture(validated.value);
   };
 
   const handleRefresh = async () => {
-    if (screenshotTabId === null) return;
-    setError(null);
-    setNotice(null);
-    setPhase('refreshing');
+    const refreshUrl = screenshot?.sourceUrl || url;
+    const validated = validateHttpUrl(refreshUrl);
+    if (validated.ok) await runCapture(validated.value, true);
+  };
+
+  const handleCancel = async () => {
+    if (!activeJobId.current || !ownerToken.current) return;
     try {
-      const result = await refreshChromeTab(screenshotTabId);
-      setScreenshot(toScreenshotMeta(result));
-      setPhase('result');
-      setNotice('Screenshot updated from the currently loaded page.');
-    } catch (refreshError: unknown) {
-      setPhase('result');
-      setError(refreshError instanceof Error ? refreshError.message : 'Screenshot refresh failed.');
+      await cancelCentralCaptureJob(activeJobId.current, ownerToken.current);
+      setNotice('Cancellation requested. The central browser will stop safely.');
+    } catch (cancelError: unknown) {
+      setError(cancelError instanceof Error ? cancelError.message : 'Could not cancel this capture request.');
     }
   };
 
@@ -111,7 +175,7 @@ export default function App() {
     try {
       setHistory(clearCaptureHistory());
     } catch (historyError: unknown) {
-      setError(historyError instanceof Error ? `Could not clear capture history: ${historyError.message}` : 'Could not clear capture history.');
+      setError(historyError instanceof Error ? `Could not clear history: ${historyError.message}` : 'Could not clear history.');
     }
   };
 
@@ -132,40 +196,65 @@ export default function App() {
               <Camera size={18} />
             </div>
             <div>
-              <h1 className="text-2xl md:text-[28px] font-semibold tracking-tight text-gray-900">Website Screenshot Capture</h1>
-              <p className="text-sm text-gray-500 mt-0.5">Capture a full-page screenshot from a webpage already open in Chrome.</p>
+              <h1 className="text-2xl md:text-[28px] font-semibold tracking-tight text-gray-900">Central Gmail Screenshot Capture</h1>
+              <p className="text-sm text-gray-500 mt-0.5">Approved messages are captured in the central Chrome browser.</p>
             </div>
           </div>
         </header>
+
+        <div className="mb-6 flex flex-wrap gap-3 text-xs" aria-live="polite">
+          <ConnectionIndicator label="Central Capture Server" connected={connection.backendConnected} />
+          <ConnectionIndicator label="Chrome Browser" connected={connection.chromeConnected} />
+          <span className="rounded-full border border-gray-200 bg-white px-3 py-1.5 text-gray-600">
+            Queue: {connection.queueLength}{connection.processing ? ' waiting (1 processing)' : ' waiting'}
+          </span>
+        </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <div className="lg:col-span-5">
             <div className="bg-white border border-gray-200 rounded-xl shadow-card p-5 md:p-6">
               <form onSubmit={handleCapture}>
-                <label className="block text-sm font-medium text-gray-800 mb-2" htmlFor="url-input">Website URL</label>
+                <label className="block text-sm font-medium text-gray-800 mb-2" htmlFor="url-input">Approved Gmail message URL</label>
                 <div className="relative">
                   <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-gray-400"><Globe size={16} /></span>
                   <input
                     id="url-input"
                     type="url"
+                    maxLength={2048}
                     value={url}
                     onChange={(event) => setUrl(event.target.value)}
                     disabled={isBusy}
-                    placeholder="https://example.com"
+                    placeholder="https://mail.google.com/mail/u/0/#inbox/message-id"
                     className="w-full rounded-lg border border-gray-300 bg-white py-2.5 pl-9 pr-3 text-sm text-gray-900 placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-gray-900/10 focus:border-gray-400 disabled:bg-gray-50 disabled:text-gray-500"
                   />
                 </div>
-                <p className="mt-2 text-xs text-gray-500">Open this URL in the current Chrome window first. Capture uses that tab and its existing sign-in state.</p>
+                <p className="mt-2 text-xs text-gray-500">Only URLs explicitly approved by the central server operator are accepted.</p>
                 <button
                   type="submit"
                   disabled={isBusy}
                   className="mt-5 inline-flex items-center gap-2 rounded-lg bg-gray-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-60"
                 >
-                  {phase === 'capturing' ? <Loader2 size={16} className="animate-spin" /> : <Camera size={16} />}
-                  {phase === 'capturing' ? 'Capturing...' : 'Capture Screenshot'}
+                  {isBusy ? <Loader2 size={16} className="animate-spin" /> : <Camera size={16} />}
+                  {phase === 'refreshing' ? 'Refreshing...' : isBusy ? 'Capturing...' : 'Capture Screenshot'}
                 </button>
+                {isBusy && (
+                  <button
+                    type="button"
+                    onClick={handleCancel}
+                    className="ml-2 inline-flex items-center gap-2 rounded-lg border border-gray-300 bg-white px-3 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-50"
+                  >
+                    <X size={15} />
+                    Cancel
+                  </button>
+                )}
               </form>
 
+              {isBusy && job && (
+                <div className="mt-5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2.5 text-sm text-blue-800" role="status">
+                  <div className="font-medium">{job.status}{job.status === 'PENDING' && job.queuePosition ? ` · queue position ${job.queuePosition}` : ''}</div>
+                  <div className="mt-1 text-xs">{job.progress}</div>
+                </div>
+              )}
               {error && (
                 <div className="mt-5 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-sm text-red-700 flex items-start gap-2" role="alert">
                   <AlertTriangle size={16} className="mt-0.5 shrink-0" />
@@ -176,7 +265,7 @@ export default function App() {
                 <div className="mt-5 rounded-lg border border-green-200 bg-green-50 px-3 py-2.5 text-sm text-green-800" role="status">{notice}</div>
               )}
               <p className="mt-5 text-xs text-gray-500 leading-relaxed">
-                The extension does not create tabs, navigate to the submitted URL, copy cookies, or open a separate Google login page.
+                The website sends only an approved message request to the central server. Gmail is opened and captured on the central PC; the visitor’s browser and extensions are not used.
               </p>
             </div>
           </div>
@@ -189,7 +278,7 @@ export default function App() {
                     <ImagePlaceholder />
                   </div>
                   <h3 className="text-base font-semibold text-gray-900">No screenshot yet</h3>
-                  <p className="mt-2 text-sm text-gray-500">Enter a URL that is already open in Chrome, then capture its full page.</p>
+                  <p className="mt-2 text-sm text-gray-500">Enter an approved Gmail message URL to queue a capture on the central PC.</p>
                 </div>
               </div>
             ) : (
@@ -197,7 +286,7 @@ export default function App() {
                 <div className="bg-white border border-gray-200 rounded-xl shadow-card p-4 md:p-5">
                   <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-3">
                     <div className="min-w-0">
-                      <div className="text-xs font-medium text-gray-500 uppercase tracking-wide">Captured page</div>
+                      <div className="text-xs font-medium text-gray-500 uppercase tracking-wide">Captured Gmail message</div>
                       <div className="mt-1 text-sm text-gray-900 break-all">{screenshot.finalUrl || screenshot.sourceUrl}</div>
                       <div className="mt-1 text-xs text-gray-500">Last captured: {new Date(screenshot.capturedAt).toLocaleString()}</div>
                     </div>
@@ -214,7 +303,7 @@ export default function App() {
                   {phase === 'refreshing' && (
                     <div className="mt-3 text-xs text-blue-700 flex items-center gap-2">
                       <Loader2 size={13} className="animate-spin" />
-                      Capturing the latest content in the same Chrome tab without reloading it...
+                      Requesting a new capture from the central Chrome browser...
                     </div>
                   )}
                   {screenshot.warnings.length > 0 && (
@@ -238,10 +327,19 @@ export default function App() {
         />
 
         <footer className="mt-8 text-xs text-gray-400">
-          Screenshots are captured from the existing Chrome tab using the Chrome DevTools Protocol. Use only on pages you are authorized to access.
+          Central capture is limited to operator-approved Gmail message URLs. Screenshots are held in memory temporarily and delivered only to the requesting browser.
         </footer>
       </div>
     </div>
+  );
+}
+
+function ConnectionIndicator({ label, connected }: { label: string; connected: boolean }) {
+  return (
+    <span className="inline-flex items-center gap-2 rounded-full border border-gray-200 bg-white px-3 py-1.5 text-gray-700">
+      <span className={`h-2 w-2 rounded-full ${connected ? 'bg-green-500' : 'bg-red-500'}`} />
+      {label} {connected ? 'Connected' : 'Disconnected'}
+    </span>
   );
 }
 

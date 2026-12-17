@@ -55,6 +55,32 @@ export interface ChromeCaptureResult {
   warnings: string[];
 }
 
+export type CentralCaptureJobStatus = 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
+
+export interface CentralCaptureStatus {
+  backendConnected: boolean;
+  chromeConnected: boolean;
+  queueLength: number;
+  processing: boolean;
+}
+
+export interface CentralCaptureJob {
+  jobId: string;
+  status: CentralCaptureJobStatus;
+  queuePosition: number;
+  progress: string;
+  error?: string;
+  errorCode?: string;
+  sourceUrl: string;
+  finalUrl?: string;
+  width?: number;
+  height?: number;
+  capturedAt?: string;
+  warnings: string[];
+  createdAt: string;
+  ownerToken?: string;
+}
+
 export type CaptureHistoryStatus = 'pending' | 'success' | 'failed';
 
 export interface CaptureHistoryEntry {
