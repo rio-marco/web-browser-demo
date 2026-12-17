@@ -11,53 +11,43 @@ function parseHttpUrl(value) {
   return url;
 }
 
-function isGmailSignInForTarget(tabUrl, targetUrl) {
-  if (targetUrl.hostname !== 'mail.google.com') return false;
-  let candidate;
-  try {
-    candidate = new URL(tabUrl);
-  } catch {
-    return false;
-  }
-  if (candidate.hostname !== 'accounts.google.com') return false;
-  return candidate.searchParams.get('service') === 'mail'
-    || (candidate.searchParams.get('continue') || '').includes('mail.google.com');
+function rankMatchingTabs(tabs, targetUrl) {
+  return tabs
+    .filter((tab) => Number.isInteger(tab.id) && /^https?:\/\//i.test(tab.url || ''))
+    .map((tab) => {
+      try {
+        const url = new URL(tab.url);
+        if (url.origin !== targetUrl.origin) return undefined;
+        return {
+          tab,
+          exact: url.href === targetUrl.href,
+          samePath: url.pathname === targetUrl.pathname && url.search === targetUrl.search,
+        };
+      } catch {
+        return undefined;
+      }
+    })
+    .filter((candidate) => candidate !== undefined)
+    .sort((left, right) => (
+      Number(right.tab.lastAccessed || 0) - Number(left.tab.lastAccessed || 0)
+      || Number(right.exact) - Number(left.exact)
+      || Number(right.samePath) - Number(left.samePath)
+      || left.tab.id - right.tab.id
+    ))
+    .map(({ tab }) => tab);
 }
 
-function preferActiveTab(tabs) {
-  return tabs.find((tab) => tab.active) || tabs[0];
+export function findBestMatchingTab(tabs, rawUrl) {
+  const targetUrl = parseHttpUrl(rawUrl);
+  return rankMatchingTabs(tabs, targetUrl)[0];
 }
 
 export function findMatchingTab(tabs, rawUrl) {
   const targetUrl = parseHttpUrl(rawUrl);
-  const targetWithoutHash = new URL(targetUrl);
-  targetWithoutHash.hash = '';
-  const candidates = tabs.filter((tab) => Number.isInteger(tab.id) && /^https?:\/\//i.test(tab.url || ''));
+  const tab = findBestMatchingTab(tabs, targetUrl.href);
+  if (tab) return tab;
 
-  const exact = candidates.filter((tab) => {
-    try {
-      return new URL(tab.url).href === targetUrl.href;
-    } catch {
-      return false;
-    }
-  });
-  if (exact.length) return preferActiveTab(exact);
-
-  const samePage = candidates.filter((tab) => {
-    try {
-      const candidate = new URL(tab.url);
-      candidate.hash = '';
-      return candidate.href === targetWithoutHash.href;
-    } catch {
-      return false;
-    }
-  });
-  if (samePage.length) return preferActiveTab(samePage);
-
-  const gmailSignInTabs = candidates.filter((tab) => isGmailSignInForTarget(tab.url, targetUrl));
-  if (gmailSignInTabs.length) return preferActiveTab(gmailSignInTabs);
-
-  const error = new Error(`This URL is not open in a tab in the current Chrome window. Open ${targetUrl.href} in Chrome, then try again.`);
+  const error = new Error(`This website is not open in a Chrome tab. Open ${targetUrl.origin} in Chrome, then try again.`);
   error.code = 'TAB_NOT_FOUND';
   throw error;
 }

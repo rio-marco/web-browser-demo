@@ -1,9 +1,15 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 
+vi.mock('node:dns/promises', () => ({
+  default: {
+    lookup: vi.fn(async () => [{ address: '93.184.216.34', family: 4 }]),
+  },
+}));
+
 const origin = 'http://192.168.0.131:5173';
-const approvedUrl = 'https://mail.google.com/mail/u/0/#inbox/18c1abcdef123456';
-const secondApprovedUrl = 'https://mail.google.com/mail/u/0/#inbox/18c1fedcba654321';
+const approvedUrl = 'https://mail.google.com/mail/u/0/#inbox';
+const secondApprovedUrl = 'https://www.example.com/path?q=1#section';
 
 let app: ReturnType<(typeof import('../app.js'))['createApp']>;
 let clearCentralCaptureJobsForTests: typeof import('../services/centralCaptureQueue.js')['clearCentralCaptureJobsForTests'];
@@ -13,7 +19,6 @@ let setExtensionConnection: typeof import('../services/centralCaptureQueue.js')[
 beforeAll(async () => {
   vi.stubEnv('ALLOWED_FRONTEND_ORIGINS', origin);
   vi.stubEnv('CAPTURE_ALLOWED_CLIENT_CIDRS', '127.0.0.1/32,::1/128');
-  vi.stubEnv('APPROVED_GMAIL_URLS', `${approvedUrl},${secondApprovedUrl}`);
   vi.resetModules();
   const server = await import('../app.js');
   const queue = await import('../services/centralCaptureQueue.js');
@@ -32,11 +37,11 @@ afterAll(() => {
   vi.unstubAllEnvs();
 });
 
-function postJob(url = approvedUrl) {
+function postJob(url = approvedUrl, captureMode?: 'REQUESTED_URL' | 'CURRENT_PAGE') {
   return request(app)
     .post('/api/jobs')
     .set('Origin', origin)
-    .send({ url });
+    .send({ url, ...(captureMode ? { captureMode } : {}) });
 }
 
 describe('central capture API', () => {
@@ -50,7 +55,7 @@ describe('central capture API', () => {
     expect(connected.body.chromeConnected).toBe(true);
   });
 
-  it('accepts only configured, exact Gmail message URLs', async () => {
+  it('accepts universal public HTTP and HTTPS URLs and preserves paths and fragments', async () => {
     const accepted = await postJob();
     expect(accepted.status).toBe(202);
     expect(accepted.body).toMatchObject({
@@ -61,13 +66,11 @@ describe('central capture API', () => {
     expect(accepted.body.ownerToken).toMatch(/^[A-Za-z0-9_-]{40,}$/);
     expect(accepted.body).not.toHaveProperty('dataUrl');
 
-    for (const url of [
-      'https://example.com/',
-      'http://mail.google.com/mail/u/0/#inbox/18c1abcdef123456',
-      'https://mail.google.com/mail/u/0/#inbox/18c1notapproved123',
-    ]) {
-      expect([400, 403]).toContain((await postJob(url)).status);
-    }
+    const second = await postJob(secondApprovedUrl);
+    expect(second.status).toBe(202);
+    expect(second.body.sourceUrl).toBe(secondApprovedUrl);
+    expect((await postJob('javascript:alert(1)')).status).toBe(400);
+    expect((await postJob('not-a-url')).status).toBe(400);
   });
 
   it('requires an allowed application Origin for capture requests', async () => {
@@ -105,6 +108,18 @@ describe('central capture API', () => {
     expect(unauthorized.status).toBe(404);
   });
 
+  it('passes manual refresh capture mode through the sequential queue', async () => {
+    const sent: Record<string, unknown>[] = [];
+    setExtensionConnection((message) => sent.push(message));
+    const created = await postJob(approvedUrl, 'CURRENT_PAGE');
+    expect(created.status).toBe(202);
+    expect(sent[0]).toMatchObject({
+      type: 'CAPTURE_JOB',
+      url: approvedUrl,
+      captureMode: 'CURRENT_PAGE',
+    });
+  });
+
   it('delivers the PNG only to a requester with the matching owner token', async () => {
     const sent: Record<string, unknown>[] = [];
     setExtensionConnection((message) => sent.push(message));
@@ -137,10 +152,10 @@ describe('central capture API', () => {
     expect(sent[0]).toMatchObject({ type: 'CAPTURE_JOB', url: approvedUrl });
   });
 
-  it('returns a clear central Gmail authentication error from the extension', async () => {
+  it('returns a clear website login-required error from the extension', async () => {
     setExtensionConnection(() => {});
     const created = await postJob();
-    receiveExtensionResult({ jobId: created.body.jobId, error: { code: 'GMAIL_AUTH_REQUIRED' } });
+    receiveExtensionResult({ jobId: created.body.jobId, error: { code: 'LOGIN_REQUIRED' } });
 
     const status = await request(app)
       .get(`/api/jobs/${created.body.jobId}`)
@@ -148,8 +163,8 @@ describe('central capture API', () => {
       .set('Authorization', `Bearer ${created.body.ownerToken}`);
     expect(status.body).toMatchObject({
       status: 'FAILED',
-      error: 'Gmail is signed out in the central Chrome profile. Sign in there and retry.',
-      errorCode: 'GMAIL_AUTH_REQUIRED',
+      error: 'Login is required on this website in the central Chrome profile. Sign in there and retry.',
+      errorCode: 'LOGIN_REQUIRED',
     });
   });
 

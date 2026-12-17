@@ -11,8 +11,8 @@ import {
   setExtensionConnection,
 } from '../services/centralCaptureQueue.js';
 
-const firstUrl = 'https://mail.google.com/mail/u/0/#inbox/18c1abcdef123456';
-const secondUrl = 'https://mail.google.com/mail/u/0/#inbox/18c1fedcba654321';
+const firstUrl = 'https://mail.google.com/mail/u/0/#inbox';
+const secondUrl = 'https://www.example.com/path?q=1#section';
 
 function completeJob(jobId: string, url: string) {
   receiveExtensionResult({
@@ -37,8 +37,8 @@ describe('central capture queue', () => {
   it('queues jobs serially and reports each request’s queue position and progress', () => {
     const sent: Record<string, unknown>[] = [];
     setExtensionConnection((message) => sent.push(message));
-    const first = createCentralCaptureJob(firstUrl, '18c1abcdef123456');
-    const second = createCentralCaptureJob(secondUrl, '18c1fedcba654321');
+    const first = createCentralCaptureJob(firstUrl);
+    const second = createCentralCaptureJob(secondUrl);
 
     expect(first.status).toBe('PROCESSING');
     expect(second.status).toBe('PENDING');
@@ -56,17 +56,29 @@ describe('central capture queue', () => {
 
   it('prevents duplicate active captures while issuing separate owner tokens', () => {
     setExtensionConnection(() => {});
-    const first = createCentralCaptureJob(firstUrl, '18c1abcdef123456');
-    const duplicate = createCentralCaptureJob(firstUrl, '18c1abcdef123456');
+    const first = createCentralCaptureJob(firstUrl);
+    const duplicate = createCentralCaptureJob(firstUrl);
 
     expect(duplicate.jobId).toBe(first.jobId);
     expect(duplicate.ownerToken).not.toBe(first.ownerToken);
     expect(getCentralCaptureJob(first.jobId, duplicate.ownerToken).status).toBe('PROCESSING');
   });
 
+  it('keeps requested-route captures separate from current-page refresh jobs', () => {
+    const sent: Record<string, unknown>[] = [];
+    setExtensionConnection((message) => sent.push(message));
+    const requested = createCentralCaptureJob(firstUrl, 'REQUESTED_URL');
+    const refresh = createCentralCaptureJob(firstUrl, 'CURRENT_PAGE');
+
+    expect(refresh.jobId).not.toBe(requested.jobId);
+    expect(sent[0]).toMatchObject({ url: firstUrl, captureMode: 'REQUESTED_URL' });
+    completeJob(requested.jobId, firstUrl);
+    expect(sent[1]).toMatchObject({ url: firstUrl, captureMode: 'CURRENT_PAGE' });
+  });
+
   it('isolates status and screenshot delivery by per-request owner capability', () => {
     setExtensionConnection(() => {});
-    const job = createCentralCaptureJob(firstUrl, '18c1abcdef123456');
+    const job = createCentralCaptureJob(firstUrl);
     completeJob(job.jobId, firstUrl);
 
     expect(() => getCentralCaptureJob(job.jobId, 'wrong-owner-token')).toThrow(/not found or access denied/);
@@ -76,8 +88,8 @@ describe('central capture queue', () => {
 
   it('deduplicates outstanding requests without sharing capabilities between callers', () => {
     setExtensionConnection(() => {});
-    const first = createCentralCaptureJob(firstUrl, '18c1abcdef123456');
-    const second = createCentralCaptureJob(firstUrl, '18c1abcdef123456');
+    const first = createCentralCaptureJob(firstUrl);
+    const second = createCentralCaptureJob(firstUrl);
     completeJob(first.jobId, firstUrl);
 
     expect(getCentralCaptureImage(first.jobId, first.ownerToken)).toEqual(Buffer.from('png'));
@@ -87,8 +99,8 @@ describe('central capture queue', () => {
   it('cancels a queued job and signals cancellation for an active job', () => {
     const sent: Record<string, unknown>[] = [];
     setExtensionConnection((message) => sent.push(message));
-    const active = createCentralCaptureJob(firstUrl, '18c1abcdef123456');
-    const waiting = createCentralCaptureJob(secondUrl, '18c1fedcba654321');
+    const active = createCentralCaptureJob(firstUrl);
+    const waiting = createCentralCaptureJob(secondUrl);
     expect(cancelCentralCaptureJob(waiting.jobId, waiting.ownerToken).errorCode).toBe('CANCELLED');
 
     cancelCentralCaptureJob(active.jobId, active.ownerToken);
@@ -99,7 +111,7 @@ describe('central capture queue', () => {
 
   it('fails active work on extension disconnect and reports disconnected state', () => {
     setExtensionConnection(() => {});
-    const job = createCentralCaptureJob(firstUrl, '18c1abcdef123456');
+    const job = createCentralCaptureJob(firstUrl);
     setExtensionConnection(undefined);
 
     expect(getCentralCaptureStatus()).toMatchObject({ chromeConnected: false, processing: false });
@@ -110,8 +122,8 @@ describe('central capture queue', () => {
     vi.useFakeTimers();
     const sent: Record<string, unknown>[] = [];
     setExtensionConnection((message) => sent.push(message));
-    const first = createCentralCaptureJob(firstUrl, '18c1abcdef123456');
-    const second = createCentralCaptureJob(secondUrl, '18c1fedcba654321');
+    const first = createCentralCaptureJob(firstUrl);
+    const second = createCentralCaptureJob(secondUrl);
 
     await vi.advanceTimersByTimeAsync(120000);
     expect(getCentralCaptureJob(first.jobId, first.ownerToken).errorCode).toBe('JOB_TIMEOUT');
@@ -120,10 +132,20 @@ describe('central capture queue', () => {
     expect(captures[1]).toMatchObject({ type: 'CAPTURE_JOB', jobId: second.jobId });
   });
 
-  it('rejects a completion that does not verify the requested Gmail message ID', () => {
+  it('rejects an invalid screenshot result URL', () => {
     setExtensionConnection(() => {});
-    const job = createCentralCaptureJob(firstUrl, '18c1abcdef123456');
-    completeJob(job.jobId, secondUrl);
+    const job = createCentralCaptureJob(firstUrl);
+    receiveExtensionResult({
+      jobId: job.jobId,
+      result: {
+        dataUrl: 'data:image/png;base64,cG5n',
+        width: 1280,
+        height: 900,
+        finalUrl: 'javascript:alert(1)',
+        capturedAt: new Date().toISOString(),
+        warnings: [],
+      },
+    });
     expect(getCentralCaptureJob(job.jobId, job.ownerToken).errorCode).toBe('TARGET_MISMATCH');
   });
 });

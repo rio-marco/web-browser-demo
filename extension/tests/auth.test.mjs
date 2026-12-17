@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { getGmailAuthenticationStatus } from '../src/auth.js';
+import { getWebsiteAuthenticationStatus } from '../src/auth.js';
 
 const extensionRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -27,30 +27,30 @@ describe('Chrome extension package', () => {
     assert.ok(manifest.permissions.includes('storage'));
   });
 
-  it('recognizes an authenticated Gmail application tab without treating login pages as signed in', () => {
-    assert.equal(getGmailAuthenticationStatus({
+  it('returns modular website authentication statuses', () => {
+    assert.equal(getWebsiteAuthenticationStatus({
       url: 'https://mail.google.com/mail/u/0/#inbox',
       hasPassword: false,
       hasEmail: false,
       gmailAppVisible: true,
-    }), 'authenticated');
-    assert.equal(getGmailAuthenticationStatus({
+    }), 'AUTHENTICATED');
+    assert.equal(getWebsiteAuthenticationStatus({
       url: 'https://mail.google.com/mail/u/0/',
       hasPassword: true,
       hasEmail: true,
       gmailAppVisible: false,
-    }), 'not-authenticated');
-    assert.equal(getGmailAuthenticationStatus({
+    }), 'LOGIN_REQUIRED');
+    assert.equal(getWebsiteAuthenticationStatus({
       url: 'https://accounts.google.com/v3/signin/identifier?service=mail&continue=https%3A%2F%2Fmail.google.com%2F',
       hasPassword: false,
       hasEmail: false,
       gmailAppVisible: false,
-    }), 'not-authenticated');
-    assert.equal(getGmailAuthenticationStatus({
+    }), 'LOGIN_REQUIRED');
+    assert.equal(getWebsiteAuthenticationStatus({
       url: 'https://example.com/',
       hasPassword: false,
       hasEmail: false,
       gmailAppVisible: false,
-    }), null);
+    }), 'UNKNOWN');
   });
 });

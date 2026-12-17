@@ -81,7 +81,7 @@ export async function safeGoto(page: Page, rawUrl: string, emit: Emit) {
     page.waitForLoadState('load', { timeout: Math.min(config.navigationTimeoutMs, 15000) }).catch(() => {}),
     sleep(Math.min(config.navigationTimeoutMs, 15000)),
   ]);
-  // network settle best-effort (sites like Gmail keep connections open)
+  // Network settle is best-effort; some websites keep connections open.
   await Promise.race([
     page.waitForLoadState('networkidle', { timeout: 5000 }),
     sleep(5000),

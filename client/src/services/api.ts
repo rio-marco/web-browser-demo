@@ -1,4 +1,4 @@
-import type { CaptureStatus, CentralCaptureJob, CentralCaptureStatus, ChromeCaptureResult, ProgressEvent, ScreenshotMeta } from '../types';
+import type { CaptureStatus, CentralCaptureJob, CentralCaptureMode, CentralCaptureStatus, ChromeCaptureResult, ProgressEvent, ScreenshotMeta } from '../types';
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || `${window.location.protocol}//${window.location.hostname}:3001`).replace(/\/+$/, '');
 
@@ -141,11 +141,14 @@ export async function getCentralCaptureStatus(): Promise<CentralCaptureStatus> {
   return parseJson(res);
 }
 
-export async function createCentralCaptureJob(url: string): Promise<CentralCaptureJob> {
+export async function createCentralCaptureJob(
+  url: string,
+  captureMode: CentralCaptureMode = 'REQUESTED_URL',
+): Promise<CentralCaptureJob> {
   const res = await fetch(apiUrl('/api/jobs'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url }),
+    body: JSON.stringify({ url, captureMode }),
   });
   return parseJson(res);
 }

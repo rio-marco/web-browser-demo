@@ -1,5 +1,5 @@
-import { getGmailAuthenticationStatus } from './auth.js';
-import { findMatchingTab } from './tabMatching.js';
+import { getWebsiteAuthenticationStatus } from './auth.js';
+import { findBestMatchingTab, findMatchingTab } from './tabMatching.js';
 
 const APP_ORIGINS = new Set([
   'http://localhost:5173',
@@ -22,10 +22,15 @@ async function inspectPage() {
   return {
     url: location.href,
     title: document.title,
+    width: Math.max(document.body?.scrollWidth || 0, document.documentElement?.scrollWidth || 0, window.innerWidth || 0),
+    height: Math.max(document.body?.scrollHeight || 0, document.documentElement?.scrollHeight || 0),
     hasPassword: Boolean(document.querySelector('input[type="password"]')),
     hasEmail: Boolean(document.querySelector('input[type="email"], input[name*="email" i]')),
     gmailAppVisible: Boolean(document.querySelector('[gh="tl"], [role="main"]')),
     gmailMessageVisible: Boolean(document.querySelector('.adn, [data-legacy-message-id], [data-message-id]')),
+    authenticatedIndicatorVisible: Boolean(document.querySelector(
+      '[data-testid*="account" i], [aria-label*="account" i], [aria-label*="profile" i], [aria-label*="signed in" i], [data-userid], [data-account]'
+    )),
     text: document.body?.innerText?.slice(0, 4000) || '',
   };
 }
@@ -172,77 +177,11 @@ async function preparePage(tabId, { skipExpansion = false } = {}) {
   return result;
 }
 
-function parseApprovedGmailUrl(rawUrl) {
-  let url;
-  try {
-    url = new URL(rawUrl);
-  } catch {
-    throw new Error('The central server sent an invalid Gmail URL.');
-  }
-  const match = /^#(?:inbox|all|sent|starred|important|drafts|spam|trash)\/([A-Za-z0-9_-]{8,})$/.exec(url.hash);
-  if (
-    url.protocol !== 'https:'
-    || url.hostname !== 'mail.google.com'
-    || url.port
-    || url.username
-    || url.password
-    || url.search
-    || !/^\/mail\/u\/\d+\/?$/.test(url.pathname)
-    || !match
-  ) {
-    throw new Error('The central server sent a URL outside the approved Gmail message format.');
-  }
-  url.pathname = `${url.pathname.replace(/\/+$/, '')}/`;
-  return { url: url.href, accountPath: url.pathname, messageId: match[1] };
-}
-
-function isMailSignInUrl(rawUrl) {
-  try {
-    const url = new URL(rawUrl);
-    return url.hostname === 'accounts.google.com'
-      && (url.searchParams.get('service') === 'mail' || (url.searchParams.get('continue') || '').includes('mail.google.com'));
-  } catch {
-    return false;
-  }
-}
-
 function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function findCentralGmailTab(target) {
-  const tabs = await chrome.tabs.query({});
-  const gmailTabs = tabs.filter((tab) => {
-    try {
-      const url = new URL(tab.url || '');
-      return url.hostname === 'mail.google.com' && url.pathname === target.accountPath;
-    } catch {
-      return false;
-    }
-  });
-  const exactTab = gmailTabs.find((tab) => {
-    try {
-      return new URL(tab.url).href === target.url;
-    } catch {
-      return false;
-    }
-  });
-  if (exactTab) return exactTab;
-  if (gmailTabs.length) return gmailTabs.find((tab) => tab.active) || gmailTabs[0];
-
-  const signInTab = tabs.find((tab) => isMailSignInUrl(tab.url || ''));
-  if (signInTab) return signInTab;
-  const anyGmailTab = tabs.find((tab) => {
-    try {
-      return new URL(tab.url || '').hostname === 'mail.google.com';
-    } catch {
-      return false;
-    }
-  });
-  return anyGmailTab;
-}
-
-async function waitForApprovedMessage(tabId, target, jobId, reportProgress) {
+async function waitForWebsite(tabId, jobId, reportProgress) {
   const deadline = Date.now() + 60000;
   while (Date.now() < deadline) {
     if (cancelledJobs.has(jobId)) {
@@ -250,134 +189,157 @@ async function waitForApprovedMessage(tabId, target, jobId, reportProgress) {
       error.code = 'CANCELLED';
       throw error;
     }
-    let tab;
     try {
-      tab = await chrome.tabs.get(tabId);
-      if (isMailSignInUrl(tab.url || '')) {
-        const error = new Error('Gmail is signed out in the central Chrome profile.');
-        error.code = 'GMAIL_AUTH_REQUIRED';
-        throw error;
-      }
+      const tab = await chrome.tabs.get(tabId);
       const page = await getPageInfo(tabId);
-      const auth = getGmailAuthenticationStatus(page);
-      if (auth === 'not-authenticated') {
-        const error = new Error('Gmail is signed out in the central Chrome profile.');
-        error.code = 'GMAIL_AUTH_REQUIRED';
+      const auth = getWebsiteAuthenticationStatus(page);
+      if (auth === 'LOGIN_REQUIRED') {
+        const error = new Error('The website requires login in the central Chrome profile.');
+        error.code = 'LOGIN_REQUIRED';
         throw error;
       }
-      if (auth === 'authenticated') {
-        const pageUrl = new URL(page.url);
-        const match = /^#(?:inbox|all|sent|starred|important|drafts|spam|trash)\/([A-Za-z0-9_-]{8,})$/.exec(pageUrl.hash);
-        if (match?.[1] === target.messageId && page.gmailMessageVisible) return page;
-      }
+      if (tab.status === 'complete' && documentReadyPage(page)) return page;
     } catch (error) {
-      if (error?.code === 'GMAIL_AUTH_REQUIRED' || error?.code === 'CANCELLED') throw error;
+      if (error?.code === 'LOGIN_REQUIRED' || error?.code === 'CANCELLED') throw error;
     }
-    reportProgress('Waiting for Gmail to display the approved message.');
+    reportProgress('Waiting for the website to finish loading.');
     await wait(700);
   }
-  const error = new Error('Timed out waiting for Gmail to display the approved message.');
+  const error = new Error('Timed out waiting for the website to load.');
   error.code = 'TARGET_MISMATCH';
   throw error;
 }
 
-async function captureCentralGmailJob(job, reportProgress) {
-  const target = parseApprovedGmailUrl(job.url);
-  if (job.messageId !== target.messageId) {
-    const error = new Error('The approved message identifier did not match the URL.');
-    error.code = 'TARGET_MISMATCH';
-    throw error;
-  }
+function documentReadyPage(page) {
+  return Boolean(page.url) && page.title !== undefined;
+}
 
-  let tab = await findCentralGmailTab(target);
-  if (!tab || !Number.isInteger(tab.id)) {
-    const error = new Error('No existing Gmail tab is open in the central Chrome profile. Open Gmail and sign in there; no login browser will be opened.');
-    error.code = 'BROWSER_UNAVAILABLE';
-    throw error;
-  }
-
-  let pageInfo;
+async function captureCentralWebsiteJob(job, reportProgress) {
+  let target;
   try {
-    pageInfo = await getPageInfo(tab.id);
+    target = new URL(job.url);
   } catch {
-    pageInfo = undefined;
-  }
-  const authStatus = pageInfo ? getGmailAuthenticationStatus(pageInfo) : null;
-  if (authStatus === 'not-authenticated' || isMailSignInUrl(tab.url || '')) {
-    const error = new Error('Gmail is signed out in the central Chrome profile.');
-    error.code = 'GMAIL_AUTH_REQUIRED';
-    throw error;
-  }
-  if (cancelledJobs.has(job.jobId)) {
-    const error = new Error('Capture request was cancelled.');
-    error.code = 'CANCELLED';
-    throw error;
-  }
-
-  if (new URL(tab.url || '').href !== target.url) {
-    reportProgress('Navigating an existing Gmail tab to the approved message.');
-    tab = await chrome.tabs.update(tab.id, { url: target.url });
-  }
-
-  reportProgress('Waiting for the approved Gmail message to load.');
-  const verifiedPage = await waitForApprovedMessage(tab.id, target, job.jobId, reportProgress);
-  if (!verifiedPage.gmailAppVisible || !verifiedPage.gmailMessageVisible) {
-    const error = new Error('Gmail did not display its authenticated message view.');
+    const error = new Error('The central server sent an invalid website URL.');
     error.code = 'TARGET_MISMATCH';
     throw error;
   }
-  if (cancelledJobs.has(job.jobId)) {
-    const error = new Error('Capture request was cancelled.');
-    error.code = 'CANCELLED';
-    throw error;
-  }
-
-  reportProgress('Preparing Gmail content and images for capture.');
-  const prepared = await preparePage(tab.id, { skipExpansion: true });
-  const currentTab = await chrome.tabs.get(tab.id);
-  const currentUrl = new URL(currentTab.url || '');
-  const currentId = /^#(?:inbox|all|sent|starred|important|drafts|spam|trash)\/([A-Za-z0-9_-]{8,})$/.exec(currentUrl.hash)?.[1];
-  const currentPage = await getPageInfo(tab.id);
-  if (
-    currentUrl.hostname !== 'mail.google.com'
-    || currentId !== target.messageId
-    || !currentPage.gmailAppVisible
-    || !currentPage.gmailMessageVisible
-  ) {
-    const error = new Error('Gmail navigated away from the approved message.');
+  if (target.protocol !== 'http:' && target.protocol !== 'https:' || target.username || target.password) {
+    const error = new Error('The central server sent a URL that is not safe to capture.');
     error.code = 'TARGET_MISMATCH';
     throw error;
   }
-  if (cancelledJobs.has(job.jobId)) {
-    const error = new Error('Capture request was cancelled.');
-    error.code = 'CANCELLED';
-    throw error;
+
+  const captureMode = job.captureMode === 'CURRENT_PAGE' ? 'CURRENT_PAGE' : 'REQUESTED_URL';
+  const tabs = await chrome.tabs.query({});
+  let tab = findBestMatchingTab(tabs, target.href);
+  let temporary = false;
+  const activeTabsBefore = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const originalActiveTab = activeTabsBefore[0]?.id;
+  if (!tab) {
+    try {
+      tab = await chrome.tabs.create({ url: target.href, active: false });
+      temporary = true;
+    } catch {
+      const error = new Error('Could not open an inactive capture tab in the central Chrome profile.');
+      error.code = 'TAB_CREATE_FAILED';
+      throw error;
+    }
+  } else {
+    console.info('[website-capture] selected existing tab', {
+      jobId: job.jobId,
+      tabId: tab.id,
+      host: target.hostname,
+      captureMode,
+    });
+  }
+  if (temporary) {
+    console.info('[website-capture] created temporary inactive tab', {
+      jobId: job.jobId,
+      tabId: tab.id,
+      host: target.hostname,
+      captureMode,
+    });
   }
 
-  reportProgress('Capturing the approved Gmail message.');
-  const screenshot = await captureWithDevTools(tab.id, prepared.width, prepared.height);
-  const finalTab = await chrome.tabs.get(tab.id);
-  const finalUrl = new URL(finalTab.url || '');
-  const finalPage = await getPageInfo(tab.id);
-  const finalMessageId = /^#(?:inbox|all|sent|starred|important|drafts|spam|trash)\/([A-Za-z0-9_-]{8,})$/.exec(finalUrl.hash)?.[1];
-  if (
-    finalUrl.hostname !== 'mail.google.com'
-    || finalMessageId !== target.messageId
-    || !finalPage.gmailAppVisible
-    || !finalPage.gmailMessageVisible
-  ) {
-    const error = new Error('Gmail changed away from the approved message during capture.');
-    error.code = 'TARGET_MISMATCH';
-    throw error;
+  try {
+    if (!Number.isInteger(tab.id)) throw new Error('Chrome did not provide a capture tab.');
+    if (captureMode === 'REQUESTED_URL' && !temporary && tab.url !== target.href) {
+      reportProgress('Navigating the matching Chrome tab to the requested URL.');
+      await chrome.tabs.update(tab.id, { url: target.href });
+    } else if (captureMode === 'CURRENT_PAGE') {
+      reportProgress('Capturing the current page in the matching Chrome tab.');
+    }
+    reportProgress('Waiting for the website to load.');
+    await waitForWebsite(tab.id, job.jobId, reportProgress);
+    if (cancelledJobs.has(job.jobId)) throw Object.assign(new Error('Capture request was cancelled.'), { code: 'CANCELLED' });
+
+    const page = await getPageInfo(tab.id);
+    const auth = getWebsiteAuthenticationStatus(page);
+    if (auth === 'LOGIN_REQUIRED') throw Object.assign(new Error('The website requires login in the central Chrome profile.'), { code: 'LOGIN_REQUIRED' });
+
+    let prepared;
+    if (temporary) {
+      reportProgress(auth === 'UNKNOWN'
+        ? 'Preparing website content. Login status could not be verified.'
+        : 'Preparing website content and images for capture.');
+      prepared = await preparePage(tab.id);
+    } else {
+      prepared = {
+        width: page.width,
+        height: page.height,
+        warnings: [],
+      };
+    }
+    if (cancelledJobs.has(job.jobId)) throw Object.assign(new Error('Capture request was cancelled.'), { code: 'CANCELLED' });
+
+    const captureStartTab = await chrome.tabs.get(tab.id);
+    let captureStartUrl;
+    try {
+      captureStartUrl = new URL(captureStartTab.url || page.url).href;
+    } catch {
+      throw Object.assign(new Error('Chrome could not determine the current capture tab URL.'), { code: 'TARGET_MISMATCH' });
+    }
+    reportProgress('Capturing the website.');
+    const screenshot = await captureWithDevTools(tab.id, prepared.width, prepared.height);
+    const finalTab = await chrome.tabs.get(tab.id);
+    let finalUrl;
+    try {
+      finalUrl = new URL(finalTab.url || page.url);
+    } catch {
+      throw Object.assign(new Error('Chrome could not verify the captured website URL.'), { code: 'TARGET_MISMATCH' });
+    }
+    if (!['http:', 'https:'].includes(finalUrl.protocol)) throw Object.assign(new Error('Chrome navigated to an unsupported URL.'), { code: 'TARGET_MISMATCH' });
+    if (finalUrl.href !== captureStartUrl) {
+      throw Object.assign(new Error('The page changed while Chrome was capturing it. Retry to capture its current state.'), { code: 'TARGET_MISMATCH' });
+    }
+    return {
+      dataUrl: `data:image/png;base64,${screenshot.data}`,
+      width: screenshot.width,
+      height: screenshot.height,
+      finalUrl: finalUrl.href,
+      capturedAt: new Date().toISOString(),
+      warnings: [...prepared.warnings, ...(auth === 'UNKNOWN' ? ['Login status could not be verified; the page was captured according to the configured policy.'] : [])],
+    };
+  } finally {
+    if (temporary && Number.isInteger(tab.id)) {
+      try {
+        await chrome.tabs.remove(tab.id);
+      } catch {
+        // The temporary tab may already have been closed by the user.
+      }
+    }
+    if (originalActiveTab !== undefined) {
+      const activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      const currentActiveTab = activeTabs[0]?.id;
+      if (currentActiveTab !== undefined && currentActiveTab !== originalActiveTab) {
+        console.warn('[website-capture] active tab changed during capture; not forcing focus restoration', {
+          jobId: job.jobId,
+          originalActiveTab,
+          currentActiveTab,
+        });
+      }
+    }
   }
-  return {
-    dataUrl: `data:image/png;base64,${screenshot.data}`,
-    width: screenshot.width,
-    height: screenshot.height,
-    finalUrl: finalUrl.href,
-    capturedAt: new Date().toISOString(),
-    warnings: prepared.warnings,
-  };
 }
 
 async function captureWithDevTools(tabId, width, height) {
@@ -412,12 +374,10 @@ async function captureTab(tabId, sourceUrl) {
   }
 
   const page = await getPageInfo(tabId);
-  const auth = getGmailAuthenticationStatus(page);
-  if (auth !== null && auth !== 'authenticated') {
-    const error = new Error(auth === 'not-authenticated'
-      ? 'Gmail is signed out in the existing Chrome tab. Sign in using that tab, then capture again.'
-      : 'Gmail authentication could not be confirmed in the existing Chrome tab. Wait for Gmail to finish loading and try again.');
-    error.code = 'GMAIL_AUTH_REQUIRED';
+  const auth = getWebsiteAuthenticationStatus(page);
+  if (auth === 'LOGIN_REQUIRED') {
+    const error = new Error('Login is required on this website in the central Chrome profile.');
+    error.code = 'LOGIN_REQUIRED';
     throw error;
   }
 
@@ -432,7 +392,10 @@ async function captureTab(tabId, sourceUrl) {
     sourceUrl,
     finalUrl: currentTab.url || page.url,
     capturedAt: new Date().toISOString(),
-    warnings: prepared.warnings,
+    warnings: [
+      ...prepared.warnings,
+      ...(auth === 'UNKNOWN' ? ['Login status could not be verified; capture proceeded without assuming authentication.'] : []),
+    ],
   };
 }
 
@@ -474,7 +437,7 @@ export async function executeCentralCaptureJob(job, sendMessage) {
     return;
   }
   try {
-    const result = await captureCentralGmailJob(job, reportProgress);
+    const result = await captureCentralWebsiteJob(job, reportProgress);
     if (cancelledJobs.has(job.jobId)) {
       sendMessage({ type: 'JOB_RESULT', jobId: job.jobId, error: { code: 'CANCELLED' } });
     } else {

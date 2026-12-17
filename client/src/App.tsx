@@ -15,6 +15,7 @@ import {
   deleteCaptureHistoryEntry,
   getCaptureHistory,
   loadCaptureHistory,
+  updateCaptureHistoryUrl,
   updateCaptureHistoryStatus,
 } from './services/captureHistory';
 import { deleteCaptureScreenshots, getCaptureScreenshot, saveCaptureScreenshot } from './services/screenshotStorage';
@@ -22,7 +23,11 @@ import type { CaptureHistoryEntry, CentralCaptureJob, CentralCaptureStatus, Scre
 import { validateHttpUrl } from './utils/url';
 
 type CapturePhase = 'idle' | 'capturing' | 'refreshing' | 'result' | 'failed';
-type CaptureOptions = { refreshing?: boolean; createHistoryRecord?: boolean };
+type CaptureOptions = {
+  refreshing?: boolean;
+  createHistoryRecord?: boolean;
+  captureCurrentPage?: boolean;
+};
 
 const initialConnectionStatus: CentralCaptureStatus = {
   backendConnected: false,
@@ -115,7 +120,10 @@ export default function App() {
     setPhase(options.refreshing ? 'refreshing' : 'capturing');
     let captureJob: CentralCaptureJob | undefined;
     try {
-      captureJob = await createCentralCaptureJob(captureUrl);
+      captureJob = await createCentralCaptureJob(
+        captureUrl,
+        options.captureCurrentPage ? 'CURRENT_PAGE' : 'REQUESTED_URL',
+      );
       if (!captureJob.ownerToken) throw new Error('The server did not return this request’s private job access token.');
       ownerToken.current = captureJob.ownerToken;
       activeJobId.current = captureJob.jobId;
@@ -144,6 +152,7 @@ export default function App() {
       );
       setScreenshot(screenshotMeta);
       setPhase('result');
+      if (options.captureCurrentPage && latest.finalUrl) setUrl(latest.finalUrl);
 
       let savedMeta: SavedScreenshotMeta | undefined;
       let persistenceWarning: string | null = null;
@@ -168,6 +177,9 @@ export default function App() {
               : 'Screenshot captured, but it could not be saved in browser storage. Browser storage may be full.';
         }
         try {
+          if (options.captureCurrentPage && latest.finalUrl) {
+            setHistory(updateCaptureHistoryUrl(entryId, latest.finalUrl));
+          }
           setHistory(updateCaptureHistoryStatus(entryId, 'success', savedMeta));
         } catch (historyError: unknown) {
           setError(historyError instanceof Error ? `Screenshot captured, but history could not be updated: ${historyError.message}` : 'Screenshot captured, but history could not be updated.');
@@ -218,7 +230,13 @@ export default function App() {
 
   const handleRefresh = async () => {
     const validated = validateHttpUrl(url);
-    if (validated.ok) await runCapture(validated.value, { refreshing: true, createHistoryRecord: true });
+    if (validated.ok) {
+      await runCapture(validated.value, {
+        refreshing: true,
+        createHistoryRecord: true,
+        captureCurrentPage: true,
+      });
+    }
   };
 
   const handleSelectHistory = async (entry: CaptureHistoryEntry) => {
@@ -324,8 +342,8 @@ export default function App() {
               <Camera size={18} />
             </div>
             <div>
-              <h1 className="text-2xl md:text-[28px] font-semibold tracking-tight text-gray-900">Central Gmail Screenshot Capture</h1>
-              <p className="text-sm text-gray-500 mt-0.5">Approved messages are captured in the central Chrome browser.</p>
+              <h1 className="text-2xl md:text-[28px] font-semibold tracking-tight text-gray-900">Central Website Screenshot Capture</h1>
+              <p className="text-sm text-gray-500 mt-0.5">Public websites are captured in the central Chrome browser.</p>
             </div>
           </div>
         </header>
@@ -342,7 +360,7 @@ export default function App() {
           <div className="lg:col-span-5">
             <div className="bg-white border border-gray-200 rounded-xl shadow-card p-5 md:p-6">
               <form onSubmit={handleCapture}>
-                <label className="block text-sm font-medium text-gray-800 mb-2" htmlFor="url-input">Approved Gmail message URL</label>
+                <label className="block text-sm font-medium text-gray-800 mb-2" htmlFor="url-input">Website URL</label>
                 <div className="relative">
                   <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-gray-400"><Globe size={16} /></span>
                   <input
@@ -352,11 +370,11 @@ export default function App() {
                     value={url}
                     onChange={(event) => setUrl(event.target.value)}
                     disabled={isBusy}
-                    placeholder="https://mail.google.com/mail/u/0/#inbox/message-id"
+                    placeholder="https://www.example.com/path?query=value#section"
                     className="w-full rounded-lg border border-gray-300 bg-white py-2.5 pl-9 pr-3 text-sm text-gray-900 placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-gray-900/10 focus:border-gray-400 disabled:bg-gray-50 disabled:text-gray-500"
                   />
                 </div>
-                <p className="mt-2 text-xs text-gray-500">Only URLs explicitly approved by the central server operator are accepted.</p>
+                <p className="mt-2 text-xs text-gray-500">Enter any public HTTP or HTTPS website URL. Private and local network destinations are rejected.</p>
                 <button
                   type="submit"
                   disabled={isBusy}
@@ -393,7 +411,7 @@ export default function App() {
                 <div className="mt-5 rounded-lg border border-green-200 bg-green-50 px-3 py-2.5 text-sm text-green-800" role="status">{notice}</div>
               )}
               <p className="mt-5 text-xs text-gray-500 leading-relaxed">
-                The website sends only an approved message request to the central server. Gmail is opened and captured on the central PC; the visitor’s browser and extensions are not used.
+                The website URL is sent to the central server and captured by the central Chrome profile. The visitor’s browser and extensions are not used.
               </p>
             </div>
           </div>
@@ -455,7 +473,7 @@ export default function App() {
                     <ImagePlaceholder />
                   </div>
                   <h3 className="text-base font-semibold text-gray-900">No screenshot yet</h3>
-                  <p className="mt-2 text-sm text-gray-500">Enter an approved Gmail message URL to queue a capture on the central PC.</p>
+                  <p className="mt-2 text-sm text-gray-500">Enter any public HTTP or HTTPS website URL to queue a capture on the central PC.</p>
                 </div>
               </div>
             ) : (
@@ -463,7 +481,7 @@ export default function App() {
                 <div className="bg-white border border-gray-200 rounded-xl shadow-card p-4 md:p-5">
                   <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-3">
                     <div className="min-w-0">
-                      <div className="text-xs font-medium text-gray-500 uppercase tracking-wide">Captured Gmail message</div>
+                      <div className="text-xs font-medium text-gray-500 uppercase tracking-wide">Captured website</div>
                       <div className="mt-1 text-sm text-gray-900 break-all">{screenshot.finalUrl || screenshot.sourceUrl}</div>
                       <div className="mt-1 text-xs text-gray-500">Last captured: {new Date(screenshot.capturedAt).toLocaleString()}</div>
                     </div>
@@ -507,7 +525,7 @@ export default function App() {
         />
 
         <footer className="mt-8 text-xs text-gray-400">
-          Central capture is limited to operator-approved Gmail message URLs. Screenshots are held temporarily in browser storage and delivered only to the requesting browser.
+          Central capture accepts public HTTP and HTTPS website URLs. Screenshots are held temporarily in server memory and delivered only to the requesting browser.
         </footer>
       </div>
     </div>

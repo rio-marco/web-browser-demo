@@ -80,7 +80,7 @@ describe('Chrome extension API bridge', () => {
       expect(fetch).toHaveBeenNthCalledWith(1, 'http://localhost:3001/api/central/status', { cache: 'no-store' });
       expect(fetch).toHaveBeenNthCalledWith(2, 'http://localhost:3001/api/jobs', expect.objectContaining({
         method: 'POST',
-        body: JSON.stringify({ url: screenshot.sourceUrl }),
+        body: JSON.stringify({ url: screenshot.sourceUrl, captureMode: 'REQUESTED_URL' }),
       }));
     });
 

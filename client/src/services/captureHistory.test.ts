@@ -5,6 +5,7 @@ import {
   getCaptureHistory,
   loadCaptureHistory,
   recordCaptureAttempt,
+  updateCaptureHistoryUrl,
   updateCaptureHistoryStatus,
 } from './captureHistory';
 
@@ -78,11 +79,33 @@ describe('capture history storage', () => {
       sourceUrl: successEntry.url,
       warnings: [],
     });
+
     updateCaptureHistoryStatus(failureEntry.id, 'failed');
 
     expect(getCaptureHistory().find((entry) => entry.hostname === 'success.example')?.status).toBe('success');
     expect(getCaptureHistory().find((entry) => entry.hostname === 'success.example')?.screenshotId).toBe(successEntry.id);
     expect(getCaptureHistory().find((entry) => entry.hostname === 'failure.example')?.status).toBe('failed');
+  });
+
+  it('updates a refresh record to the actual captured SPA route without replacing its screenshot reference', () => {
+    const entry = recordCaptureAttempt('https://mail.google.com/mail/u/0/#inbox')[0];
+    updateCaptureHistoryStatus(entry.id, 'success', {
+      captureId: 'original-image',
+      width: 1200,
+      height: 900,
+      capturedAt: entry.lastAttemptedAt,
+      finalUrl: entry.url,
+      sourceUrl: entry.url,
+      warnings: [],
+    });
+    const refreshed = recordCaptureAttempt(entry.url)[0];
+    updateCaptureHistoryUrl(refreshed.id, 'https://mail.google.com/mail/u/0/#inbox/message-id');
+
+    expect(getCaptureHistory().find((item) => item.id === refreshed.id)).toMatchObject({
+      url: 'https://mail.google.com/mail/u/0/#inbox/message-id',
+      hostname: 'mail.google.com',
+    });
+    expect(getCaptureHistory().find((item) => item.id === entry.id)?.screenshotId).toBe(entry.id);
   });
 
   it('sorts entries by most recent attempt first', () => {

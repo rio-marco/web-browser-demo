@@ -56,6 +56,7 @@ export interface ChromeCaptureResult {
 }
 
 export type CentralCaptureJobStatus = 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
+export type CentralCaptureMode = 'REQUESTED_URL' | 'CURRENT_PAGE';
 
 export interface CentralCaptureStatus {
   backendConnected: boolean;

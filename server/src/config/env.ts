@@ -37,7 +37,6 @@ export const config = {
   captureMaxRetainedJobs: num(process.env.CAPTURE_MAX_RETAINED_JOBS, 100),
   captureMaxMemoryBytes: num(process.env.CAPTURE_MAX_MEMORY_BYTES, 100 * 1024 * 1024),
   maxScreenshotBytes: num(process.env.MAX_SCREENSHOT_BYTES, 25 * 1024 * 1024),
-  approvedGmailUrls: list(process.env.APPROVED_GMAIL_URLS),
   // Default false for local demo so "Open login browser" can show a real window.
   headless: bool(process.env.HEADLESS, false),
   navigationTimeoutMs: num(process.env.NAVIGATION_TIMEOUT_MS, 45000),

@@ -11,10 +11,6 @@ function fakePage(url: string, title: string, signals: { hasPassword: boolean; h
 }
 
 describe('authentication wall detection', () => {
-  it('does not flag Gmail URLs with continue query parameters', () => {
-    expect(detectAuthWall('https://mail.google.com/mail/u/0/?continue=https%3A%2F%2Fmail.google.com%2Fmail%2F', 'Inbox', 'Inbox messaging google mail')).toBe(false);
-  });
-
   it('does not flag ordinary pages that mention sign-in text without credentials', () => {
     expect(detectAuthWall('https://example.com/blog/sign-in-guide', 'Sign in guide', 'Learn how sign in works')).toBe(false);
   });
@@ -29,15 +25,6 @@ describe('authentication wall detection', () => {
 });
 
 describe('dedicated browser login state', () => {
-  it('treats a Gmail inbox page as authenticated', async () => {
-    const state = await getLoginState(fakePage('https://mail.google.com/mail/u/0/#inbox/FMfcgzQjgzlRBxhFQMvBmbrRRQPcLfss', 'Inbox', {
-      hasPassword: false,
-      hasEmail: false,
-      text: 'Inbox Search mail Compose',
-    }));
-    expect(state.authenticated).toBe(true);
-  });
-
   it('treats a Google sign-in page as unauthenticated', async () => {
     const state = await getLoginState(fakePage('https://accounts.google.com/v3/signin/identifier?service=mail', 'Sign in - Google Accounts', {
       hasPassword: true,

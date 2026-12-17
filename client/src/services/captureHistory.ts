@@ -161,6 +161,19 @@ export function updateCaptureHistoryStatus(
   return saveHistory(updatedHistory);
 }
 
+export function updateCaptureHistoryUrl(id: string, url: string): CaptureHistoryEntry[] {
+  const normalizedUrl = normalizeUrl(url);
+  const currentHistory = getCaptureHistory();
+  let foundEntry = false;
+  const updatedHistory = currentHistory.map((entry) => {
+    if (entry.id !== id) return entry;
+    foundEntry = true;
+    return { ...entry, url: normalizedUrl.toString(), hostname: normalizedUrl.hostname };
+  });
+  if (!foundEntry) throw new Error('Capture history record could not be found.');
+  return saveHistory(updatedHistory);
+}
+
 export function deleteCaptureHistoryEntry(id: string): CaptureHistoryEntry[] {
   return saveHistory(getCaptureHistory().filter((entry) => entry.id !== id));
 }

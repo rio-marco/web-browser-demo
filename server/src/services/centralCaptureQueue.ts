@@ -1,15 +1,15 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { nanoid } from 'nanoid';
 import { config } from '../config/env.js';
-import { extractGmailMessageId } from '../utils/gmailUrl.js';
 
 export type CentralJobStatus = 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
+export type CentralCaptureMode = 'REQUESTED_URL' | 'CURRENT_PAGE';
 
 interface CentralCaptureJob {
   id: string;
   ownerHashes: Buffer[];
   url: string;
-  messageId: string;
+  captureMode: CentralCaptureMode;
   status: CentralJobStatus;
   createdAt: string;
   updatedAt: string;
@@ -58,6 +58,16 @@ function hasJobAccess(job: CentralCaptureJob, token: string | undefined): boolea
   return job.ownerHashes.some((ownerHash) => timingSafeEqual(ownerHash, provided));
 }
 
+function isValidHttpResultUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl) return false;
+  try {
+    const url = new URL(rawUrl);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 function publicJob(job: CentralCaptureJob) {
   return {
     jobId: job.id,
@@ -101,10 +111,10 @@ function dispatchNext() {
     if (!job || job.status !== 'PENDING') continue;
     activeJobId = job.id;
     job.status = 'PROCESSING';
-    job.progress = 'Sending the approved message to the central Chrome browser.';
+    job.progress = 'Sending the website URL to the central Chrome browser.';
     job.updatedAt = new Date().toISOString();
     try {
-      extensionSender({ type: 'CAPTURE_JOB', jobId: job.id, url: job.url, messageId: job.messageId });
+      extensionSender({ type: 'CAPTURE_JOB', jobId: job.id, url: job.url, captureMode: job.captureMode });
     } catch {
       activeJobId = undefined;
       finish(job, 'FAILED', 'The central Chrome extension connection was lost.', 'EXTENSION_DISCONNECTED');
@@ -114,9 +124,9 @@ function dispatchNext() {
   }
 }
 
-export function createCentralCaptureJob(url: string, messageId: string) {
+export function createCentralCaptureJob(url: string, captureMode: CentralCaptureMode = 'REQUESTED_URL') {
   const duplicate = Array.from(jobs.values()).find((job) => (
-    job.url === url && (job.status === 'PENDING' || job.status === 'PROCESSING')
+    job.url === url && job.captureMode === captureMode && (job.status === 'PENDING' || job.status === 'PROCESSING')
   ));
   const ownerToken = randomBytes(32).toString('base64url');
   if (duplicate && duplicate.ownerHashes.length < 50) {
@@ -138,7 +148,7 @@ export function createCentralCaptureJob(url: string, messageId: string) {
     id,
     ownerHashes: [hashToken(ownerToken)],
     url,
-    messageId,
+    captureMode,
     status: 'PENDING',
     createdAt: now,
     updatedAt: now,
@@ -227,15 +237,15 @@ export function receiveExtensionResult(message: ExtensionCaptureResult) {
 
   if (message.error) {
     const code = message.error.code || 'CAPTURE_FAILED';
-    const safeMessage = code === 'GMAIL_AUTH_REQUIRED'
-      ? 'Gmail is signed out in the central Chrome profile. Sign in there and retry.'
+    const safeMessage = code === 'LOGIN_REQUIRED'
+      ? 'Login is required on this website in the central Chrome profile. Sign in there and retry.'
       : code === 'TARGET_MISMATCH'
-        ? 'Chrome did not display the approved Gmail message. No screenshot was returned.'
-        : code === 'BROWSER_UNAVAILABLE'
-          ? 'No Gmail tab is available in the central Chrome profile. Open Gmail there and retry.'
+        ? 'Chrome could not verify that the requested website loaded. No screenshot was returned.'
+        : code === 'TAB_CREATE_FAILED'
+          ? 'A capture tab could not be opened in the central Chrome profile.'
           : code === 'CANCELLED'
             ? 'Capture request was cancelled.'
-            : 'The central Chrome browser could not capture this message.';
+            : 'The central Chrome browser could not capture this website.';
     finish(job, 'FAILED', safeMessage, code);
   } else {
     const result = message.result;
@@ -243,12 +253,10 @@ export function receiveExtensionResult(message: ExtensionCaptureResult) {
     const maxBase64Length = Math.ceil(config.maxScreenshotBytes * 4 / 3) + 32;
     if (!result || !match || result.dataUrl.length > maxBase64Length) {
       finish(job, 'FAILED', 'Chrome returned an invalid or oversized screenshot.', 'INVALID_SCREENSHOT');
-    } else if (
-      !Number.isInteger(result.width) || result.width <= 0
+    } else if (!Number.isInteger(result.width) || result.width <= 0
       || !Number.isInteger(result.height) || result.height <= 0
-      || extractGmailMessageId(result.finalUrl) !== job.messageId
-    ) {
-      finish(job, 'FAILED', 'Chrome did not verify the requested Gmail message.', 'TARGET_MISMATCH');
+      || !isValidHttpResultUrl(result.finalUrl)) {
+      finish(job, 'FAILED', 'Chrome did not return a valid captured website result.', 'TARGET_MISMATCH');
     } else {
       const image = Buffer.from(match[1], 'base64');
       if (image.length > config.maxScreenshotBytes) {

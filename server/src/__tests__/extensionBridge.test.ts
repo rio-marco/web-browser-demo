@@ -55,9 +55,9 @@ describe('private extension bridge', () => {
     extension.send(JSON.stringify({ type: 'AUTH', token: bridgeToken }));
     await readyMessage;
 
-    const job = createCentralCaptureJob(approvedUrl, '18c1abcdef123456');
+    const job = createCentralCaptureJob(approvedUrl, 'CURRENT_PAGE');
     const captureMessage = await waitForMessage(extension, 'CAPTURE_JOB');
-    expect(captureMessage).toMatchObject({ jobId: job.jobId, url: approvedUrl });
+    expect(captureMessage).toMatchObject({ jobId: job.jobId, url: approvedUrl, captureMode: 'CURRENT_PAGE' });
 
     extension.send(JSON.stringify({
       type: 'JOB_RESULT',
