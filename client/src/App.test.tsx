@@ -281,6 +281,52 @@ describe('centralized screenshot UI', () => {
     expect(screenshotStore.size).toBe(3);
   });
 
+  it('refreshes a selected Gmail history message using the exact selected URL, not CURRENT_PAGE', async () => {
+    const selectedGmailMessageUrl = 'https://mail.google.com/mail/u/0/#inbox/FMfcgzQfBslFPHNswPkWqqmwzqwfBNfj';
+    const selected = seedSavedHistory(selectedGmailMessageUrl);
+    render(<App />);
+    const user = userEvent.setup();
+
+    await user.click(screen.getByRole('button', { name: `Select ${new URL(selectedGmailMessageUrl).hostname} capture` }));
+    expect(screen.getByLabelText('Website URL')).toHaveValue(selectedGmailMessageUrl);
+    expect(await screen.findByRole('img', { name: `Saved Capture screenshot of ${selectedGmailMessageUrl}` })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    await screen.findByText('A new screenshot was captured by the central Chrome browser.');
+
+    expect(createCentralCaptureJobMock).toHaveBeenCalledTimes(1);
+    expect(createCentralCaptureJobMock).toHaveBeenCalledWith(selectedGmailMessageUrl, 'REQUESTED_URL');
+    expect(getCentralCaptureJobMock).toHaveBeenCalledWith(
+      'central-job-1',
+      'owner-token-1-long-enough-to-pass-server-validation',
+    );
+    expect(getCentralCaptureImageMock).toHaveBeenCalledWith(
+      'central-job-1',
+      'owner-token-1-long-enough-to-pass-server-validation',
+    );
+    expect(screen.getByLabelText('Website URL')).toHaveValue(selectedGmailMessageUrl);
+
+    const entries = getCaptureHistory();
+    expect(entries).toHaveLength(2);
+    const refreshed = entries.find((entry) => entry.id !== selected.id);
+    expect(refreshed).toMatchObject({
+      url: selectedGmailMessageUrl,
+      status: 'success',
+      captureCount: 1,
+      screenshotId: refreshed?.id,
+    });
+    expect(refreshed?.screenshot?.finalUrl).toBe(selectedGmailMessageUrl);
+    expect(refreshed?.screenshot?.sourceUrl).toBe(selectedGmailMessageUrl);
+    expect(entries.find((entry) => entry.id === selected.id)).toMatchObject({
+      url: selectedGmailMessageUrl,
+      status: 'success',
+      captureCount: 1,
+      screenshotId: selected.id,
+    });
+    expect(screenshotStore.get(selected.id)).toBeDefined();
+    expect(screenshotStore.get(refreshed!.id)).toBeDefined();
+  });
+
   it('loads the selected history URL and saved screenshot without triggering capture', async () => {
     const savedEntry = seedSavedHistory();
     render(<App />);

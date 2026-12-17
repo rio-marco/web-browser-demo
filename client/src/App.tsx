@@ -134,6 +134,10 @@ export default function App() {
       }
 
       const image = await getCentralCaptureImage(captureJob.jobId, captureJob.ownerToken);
+      const finalUrl = latest.finalUrl || captureUrl;
+      if (!options.captureCurrentPage && finalUrl !== captureUrl) {
+        throw new Error(`Captured URL did not match the requested URL. Requested: ${captureUrl}. Captured: ${finalUrl}`);
+      }
       const screenshotUrl = URL.createObjectURL(image);
       const screenshotMeta = createScreenshotMeta(
         captureJob.jobId,
@@ -141,7 +145,7 @@ export default function App() {
         latest.width || 0,
         latest.height || 0,
         latest.capturedAt || new Date().toISOString(),
-        latest.finalUrl || captureUrl,
+        finalUrl,
         latest.sourceUrl,
         latest.warnings,
       );
@@ -224,13 +228,17 @@ export default function App() {
 
   const handleRefresh = async () => {
     const validated = validateHttpUrl(url);
-    if (validated.ok) {
-      await runCapture(validated.value, {
-        refreshing: true,
-        createHistoryRecord: true,
-        captureCurrentPage: true,
-      });
+    if (!validated.ok) {
+      setError(validated.error);
+      setNotice(null);
+      return;
     }
+    const isHistoryRefresh = selectedHistoryId !== null;
+    await runCapture(validated.value, {
+      refreshing: true,
+      createHistoryRecord: true,
+      captureCurrentPage: !isHistoryRefresh,
+    });
   };
 
   const handleSelectHistory = async (entry: CaptureHistoryEntry) => {
