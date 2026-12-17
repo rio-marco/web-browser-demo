@@ -144,7 +144,7 @@ Automated tests validate backend URL policy, queue and ownership behavior, exten
 4. Leave the capture app as the active central Chrome tab and open the requested site in another tab. Submit its URL from the app and confirm that the matching tab is reused, the app stays active, and no existing tab is closed.
 5. Test a URL not open in Chrome. Confirm an inactive temporary tab is created for capture and only that temporary tab is closed afterward.
 6. For Gmail, capture the Inbox, open an email manually in the central profile, then click **Refresh** in the capture app. Confirm the new screenshot and new history entry use the current message fragment while the old history screenshot remains available.
-7. Select an older history entry and confirm its URL is restored and its previous screenshot is compared with a new capture without creating another history record.
+7. Select an older history entry and confirm its URL is restored and only its saved screenshot is displayed, with no new capture or history record created.
 8. Submit captures concurrently and confirm they run one at a time.
 9. Navigate to a login-required website in the central profile and retry; the app should report login required without opening or submitting credentials.
 10. Confirm malformed/private URLs are rejected and another browser session cannot retrieve a job's status/image without its owner token.

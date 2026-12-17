@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
@@ -281,118 +281,75 @@ describe('centralized screenshot UI', () => {
     expect(screenshotStore.size).toBe(3);
   });
 
-  it('restores a selected history URL, shows its saved image, and automatically captures without adding history', async () => {
+  it('loads the selected history URL and saved screenshot without triggering capture', async () => {
     const savedEntry = seedSavedHistory();
     render(<App />);
     const user = userEvent.setup();
     await user.click(screen.getByRole('button', { name: `Select ${new URL(gmailUrl).hostname} capture` }));
 
     expect(screen.getByLabelText('Website URL')).toHaveValue(gmailUrl);
-    expect(await screen.findByRole('img', { name: `Previous Capture screenshot of ${gmailUrl}` })).toHaveAttribute('src', 'blob:central-screenshot-1');
-    expect(createCentralCaptureJobMock).toHaveBeenCalledTimes(1);
-    expect(createCentralCaptureJobMock).toHaveBeenCalledWith(gmailUrl, 'REQUESTED_URL');
-    expect(await screen.findByRole('img', { name: `Latest Capture screenshot of ${gmailUrl}` })).toBeInTheDocument();
+    expect(await screen.findByRole('img', { name: `Saved Capture screenshot of ${gmailUrl}` })).toHaveAttribute('src', 'blob:central-screenshot-1');
+    expect(screen.queryByText('Latest Capture')).not.toBeInTheDocument();
+    expect(createCentralCaptureJobMock).not.toHaveBeenCalled();
+    expect(getCentralCaptureImageMock).not.toHaveBeenCalled();
+    expect(captureChromeUrlMock).not.toHaveBeenCalled();
+    expect(refreshChromeTabMock).not.toHaveBeenCalled();
     expect(getCaptureHistory()).toHaveLength(1);
     expect(getCaptureHistory()[0].id).toBe(savedEntry.id);
+    expect(getCaptureHistory()[0].screenshotId).toBe(savedEntry.id);
   });
 
-  it('keeps the previous image visible while the automatic latest capture is loading', async () => {
-    seedSavedHistory();
-    let finishCapture: ((value: { jobId: string; status: string; queuePosition: number; progress: string; sourceUrl: string; warnings: string[] }) => void) | undefined;
-    createCentralCaptureJobMock.mockResolvedValueOnce({
-      jobId: 'pending-latest',
-      ownerToken: 'pending-owner-token-long-enough-to-pass-server-validation',
-      status: 'PROCESSING',
-      queuePosition: 0,
-      progress: 'Capturing',
-      sourceUrl: gmailUrl,
-      warnings: [],
-      createdAt: new Date().toISOString(),
-    });
-    getCentralCaptureJobMock.mockImplementationOnce(() => new Promise((resolve) => { finishCapture = resolve; }));
+  it('shows a clear message when a selected history record has no saved screenshot', async () => {
+    recordCaptureAttempt(gmailUrl, '2026-02-01T10:00:00.000Z');
     render(<App />);
     const user = userEvent.setup();
     await user.click(screen.getByRole('button', { name: `Select ${new URL(gmailUrl).hostname} capture` }));
 
-    expect(await screen.findByRole('img', { name: `Previous Capture screenshot of ${gmailUrl}` })).toBeInTheDocument();
-    expect(await screen.findByText(/Requesting the latest screenshot/)).toBeInTheDocument();
-    expect(screen.queryByRole('img', { name: `Latest Capture screenshot of ${gmailUrl}` })).not.toBeInTheDocument();
-
-    await waitFor(() => expect(finishCapture).toBeDefined());
-    finishCapture?.({
-      jobId: 'pending-latest',
-      status: 'FAILED',
-      queuePosition: 0,
-      progress: 'Capture failed',
-      sourceUrl: gmailUrl,
-      warnings: [],
-    });
-    expect(await screen.findAllByText('The central capture request failed.')).toHaveLength(2);
+    expect(screen.getByLabelText('Website URL')).toHaveValue(gmailUrl);
+    expect(await screen.findByText('Screenshot not available for this history record.')).toBeInTheDocument();
+    expect(createCentralCaptureJobMock).not.toHaveBeenCalled();
   });
 
-  it('keeps the previous image visible and reports an error when the automatic capture fails', async () => {
-    seedSavedHistory();
-    getCentralCaptureJobMock.mockResolvedValueOnce({
-      jobId: 'failed-latest',
-      status: 'FAILED',
-      queuePosition: 0,
-      progress: 'Capture failed.',
-      error: 'Central browser is offline.',
-      sourceUrl: gmailUrl,
-      warnings: [],
-    });
-    render(<App />);
-    const user = userEvent.setup();
-    await user.click(screen.getByRole('button', { name: `Select ${new URL(gmailUrl).hostname} capture` }));
-
-    expect(await screen.findByRole('img', { name: `Previous Capture screenshot of ${gmailUrl}` })).toBeInTheDocument();
-    expect(await screen.findByRole('alert')).toHaveTextContent('Central browser is offline.');
-    expect(screen.getByRole('img', { name: `Previous Capture screenshot of ${gmailUrl}` })).toBeInTheDocument();
-    expect(screen.getAllByText('Central browser is offline.')).toHaveLength(2);
-  });
-
-  it('opens either comparison image in a zoomable modal and closes it with Escape', async () => {
-    seedSavedHistory();
-    render(<App />);
-    const user = userEvent.setup();
-    await user.click(screen.getByRole('button', { name: `Select ${new URL(gmailUrl).hostname} capture` }));
-    await screen.findByRole('img', { name: `Latest Capture screenshot of ${gmailUrl}` });
-
-    await user.click(screen.getByRole('button', { name: 'Open Previous Capture in zoom view' }));
-    expect(screen.getByRole('dialog', { name: 'Previous Capture zoom view' })).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Zoom in modal image' }));
-    expect(screen.getByText('125%')).toBeInTheDocument();
-    await user.keyboard('{Escape}');
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-
-    await user.click(screen.getByRole('button', { name: 'Open Latest Capture in zoom view' }));
-    expect(screen.getByRole('dialog', { name: 'Latest Capture zoom view' })).toBeInTheDocument();
-    await user.keyboard('{Escape}');
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-  });
-
-  it('loads the selected record own image when switching between history records', async () => {
+  it('switches between history records and shows the correct saved screenshot for each', async () => {
     const first = seedSavedHistory(gmailUrl);
     const second = seedSavedHistory('https://mail.google.com/mail/u/0/#inbox/another-message');
     render(<App />);
     const user = userEvent.setup();
 
     await user.click(screen.getAllByRole('button', { name: `Select ${new URL(second.url).hostname} capture` })[0]);
-    await waitFor(() => expect(screen.getByRole('img', { name: `Previous Capture screenshot of ${second.url}` })).toHaveAttribute('src', 'blob:central-screenshot-1'));
-    await screen.findByRole('img', { name: `Latest Capture screenshot of ${second.url}` });
+    expect(await screen.findByRole('img', { name: `Saved Capture screenshot of ${second.url}` })).toHaveAttribute('src', 'blob:central-screenshot-1');
     await user.click(screen.getAllByRole('button', { name: `Select ${new URL(first.url).hostname} capture` })[1]);
-    await waitFor(() => expect(screen.getByRole('img', { name: `Previous Capture screenshot of ${first.url}` })).toHaveAttribute('src', 'blob:central-screenshot-3'));
+    expect(await screen.findByRole('img', { name: `Saved Capture screenshot of ${first.url}` })).toHaveAttribute('src', 'blob:central-screenshot-2');
+    expect(createCentralCaptureJobMock).not.toHaveBeenCalled();
   });
 
-  it('does not repeat the automatic capture when React re-renders', async () => {
+  it('does not create a history record or capture when selecting history again after rerender', async () => {
     seedSavedHistory();
     const { rerender } = render(<App />);
     const user = userEvent.setup();
     await user.click(screen.getByRole('button', { name: `Select ${new URL(gmailUrl).hostname} capture` }));
-    await screen.findByRole('img', { name: `Latest Capture screenshot of ${gmailUrl}` });
+    await screen.findByRole('img', { name: `Saved Capture screenshot of ${gmailUrl}` });
     rerender(<App />);
+    expect(createCentralCaptureJobMock).not.toHaveBeenCalled();
+    expect(getCaptureHistory()).toHaveLength(1);
+  });
+
+  it('manual capture still works after selecting a history record and creates a new record', async () => {
+    const selected = seedSavedHistory();
+    render(<App />);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: `Select ${new URL(gmailUrl).hostname} capture` }));
+    await screen.findByRole('img', { name: `Saved Capture screenshot of ${gmailUrl}` });
+
+    await user.click(screen.getByRole('button', { name: 'Capture Screenshot' }));
+    await screen.findByText('Screenshot captured by the central Chrome browser.');
+
     expect(createCentralCaptureJobMock).toHaveBeenCalledTimes(1);
     expect(createCentralCaptureJobMock).toHaveBeenCalledWith(gmailUrl, 'REQUESTED_URL');
+    const entries = getCaptureHistory();
+    expect(entries).toHaveLength(2);
+    expect(entries.some((entry) => entry.id === selected.id && entry.screenshotId === selected.id)).toBe(true);
+    expect(entries.some((entry) => entry.id !== selected.id && entry.status === 'success')).toBe(true);
   });
 
   it('keeps capture history in this requesting browser and allows reusing a URL', async () => {
@@ -408,6 +365,20 @@ describe('centralized screenshot UI', () => {
     await user.clear(screen.getByLabelText('Website URL'));
     await user.click(screen.getByRole('button', { name: 'Use URL' }));
     expect(screen.getByLabelText('Website URL')).toHaveValue(gmailUrl);
+  });
+
+  it('still deletes a single history record after selecting it', async () => {
+    const saved = seedSavedHistory();
+    render(<App />);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: `Select ${new URL(gmailUrl).hostname} capture` }));
+    await screen.findByRole('img', { name: `Saved Capture screenshot of ${gmailUrl}` });
+
+    await user.click(screen.getByRole('button', { name: `Delete ${new URL(gmailUrl).hostname} from history` }));
+
+    expect(screen.getByText('No capture history yet')).toBeInTheDocument();
+    expect(getCaptureHistory()).toHaveLength(0);
+    expect(screenshotStore.has(saved.id)).toBe(false);
   });
 
   it('refreshes and clears history without requesting a screenshot', async () => {

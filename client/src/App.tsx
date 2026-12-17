@@ -55,7 +55,6 @@ export default function App() {
   const [url, setUrl] = useState('');
   const [phase, setPhase] = useState<CapturePhase>('idle');
   const [screenshot, setScreenshot] = useState<ScreenshotMeta | null>(null);
-  const [previousScreenshot, setPreviousScreenshot] = useState<ScreenshotMeta | null>(null);
   const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -89,10 +88,6 @@ export default function App() {
   useEffect(() => () => {
     if (screenshot?.screenshotUrl.startsWith('blob:')) URL.revokeObjectURL(screenshot.screenshotUrl);
   }, [screenshot]);
-
-  useEffect(() => () => {
-    if (previousScreenshot?.screenshotUrl.startsWith('blob:')) URL.revokeObjectURL(previousScreenshot.screenshotUrl);
-  }, [previousScreenshot]);
 
   const runCapture = async (captureUrl: string, options: CaptureOptions = {}) => {
     if (captureInFlight.current) return;
@@ -195,7 +190,7 @@ export default function App() {
           : 'Screenshot captured by the central Chrome browser.');
       }
     } catch (captureError: unknown) {
-      setPhase(screenshot || previousScreenshot ? 'result' : 'failed');
+      setPhase(screenshot ? 'result' : 'failed');
       const captureMessage = captureError instanceof Error ? captureError.message : 'Central screenshot capture failed.';
       if (entryId) {
         try {
@@ -224,7 +219,6 @@ export default function App() {
       return;
     }
     setSelectedHistoryId(null);
-    setPreviousScreenshot(null);
     await runCapture(validated.value);
   };
 
@@ -242,41 +236,41 @@ export default function App() {
   const handleSelectHistory = async (entry: CaptureHistoryEntry) => {
     if (captureInFlight.current) return;
     const sequence = ++selectionSequence.current;
-    const capturePromise = runCapture(entry.url, { refreshing: true, createHistoryRecord: false });
     setUrl(entry.url);
     setSelectedHistoryId(entry.id);
-    setPreviousScreenshot(null);
     setScreenshot(null);
     setError(null);
     setNotice(null);
+    setJob(null);
+    setPhase('idle');
 
-    if (entry.screenshotId) {
-      try {
-        const savedImage = await getCaptureScreenshot(entry.screenshotId);
-        if (sequence !== selectionSequence.current) return;
-        if (savedImage) {
-          const meta = entry.screenshot;
-          setPreviousScreenshot(createScreenshotMeta(
-            meta?.captureId || entry.id,
-            URL.createObjectURL(savedImage),
-            meta?.width || 0,
-            meta?.height || 0,
-            meta?.capturedAt || entry.lastAttemptedAt,
-            meta?.finalUrl || entry.url,
-            meta?.sourceUrl || entry.url,
-            meta?.warnings || [],
-          ));
-        } else {
-          setError('The screenshot for this history record is no longer available in browser storage.');
-        }
-      } catch (storageError: unknown) {
-        if (sequence === selectionSequence.current) {
-          setError(storageError instanceof Error ? `Could not load the saved screenshot: ${storageError.message}` : 'Could not load the saved screenshot.');
-        }
-      }
+    if (!entry.screenshotId) {
+      return;
     }
 
-    await capturePromise;
+    try {
+      const savedImage = await getCaptureScreenshot(entry.screenshotId);
+      if (sequence !== selectionSequence.current) return;
+      if (savedImage) {
+        const meta = entry.screenshot;
+        setScreenshot(createScreenshotMeta(
+          meta?.captureId || entry.id,
+          URL.createObjectURL(savedImage),
+          meta?.width || 0,
+          meta?.height || 0,
+          meta?.capturedAt || entry.lastAttemptedAt,
+          meta?.finalUrl || entry.url,
+          meta?.sourceUrl || entry.url,
+          meta?.warnings || [],
+        ));
+      } else {
+        setError('Screenshot not available for this history record.');
+      }
+    } catch (storageError: unknown) {
+      if (sequence === selectionSequence.current) {
+        setError(storageError instanceof Error ? `Could not load the saved screenshot: ${storageError.message}` : 'Could not load the saved screenshot.');
+      }
+    }
   };
 
   const handleCancel = async () => {
@@ -300,7 +294,10 @@ export default function App() {
       if (selectedHistoryId === entry.id) {
         selectionSequence.current += 1;
         setSelectedHistoryId(null);
-        setPreviousScreenshot(null);
+        setScreenshot(null);
+        setError(null);
+        setNotice(null);
+        setPhase('idle');
       }
     } catch (historyError: unknown) {
       setError(historyError instanceof Error ? `Could not delete history entry: ${historyError.message}` : 'Could not delete history entry.');
@@ -317,7 +314,10 @@ export default function App() {
       });
       selectionSequence.current += 1;
       setSelectedHistoryId(null);
-      setPreviousScreenshot(null);
+      setScreenshot(null);
+      setError(null);
+      setNotice(null);
+      setPhase('idle');
     } catch (historyError: unknown) {
       setError(historyError instanceof Error ? `Could not clear history: ${historyError.message}` : 'Could not clear history.');
     }
@@ -422,8 +422,12 @@ export default function App() {
                 <div className="bg-white border border-gray-200 rounded-xl shadow-card p-4 md:p-5">
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                     <div className="min-w-0">
-                      <div className="text-xs font-medium text-gray-500 uppercase tracking-wide">Comparing capture history</div>
+                      <div className="text-xs font-medium text-gray-500 uppercase tracking-wide">Saved history capture</div>
                       <div className="mt-1 break-all text-sm text-gray-900">{selectedEntry?.url || url}</div>
+                      <div className="mt-1 text-xs text-gray-500">
+                        Last attempted: {selectedEntry ? new Date(selectedEntry.lastAttemptedAt).toLocaleString() : '—'}
+                        {selectedEntry ? ` · ${selectedEntry.status === 'success' ? 'Success' : selectedEntry.status === 'failed' ? 'Failed' : 'Capturing'}` : ''}
+                      </div>
                     </div>
                     <button
                       type="button"
@@ -436,35 +440,19 @@ export default function App() {
                     </button>
                   </div>
                 </div>
-                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                  <div>
-                    {previousScreenshot
-                      ? <ScreenshotPreview key={previousScreenshot.screenshotUrl} meta={previousScreenshot} title="Previous Capture" />
-                      : (
-                        <div className="flex min-h-[260px] items-center justify-center rounded-xl border border-gray-200 bg-white p-6 text-center">
-                          <p className="text-sm text-gray-500">
-                            {selectedEntry?.screenshotId ? 'Loading the saved screenshot...' : 'No saved screenshot is available for this history record.'}
-                          </p>
-                        </div>
-                      )}
+                {screenshot ? (
+                  <ScreenshotPreview key={screenshot.screenshotUrl} meta={screenshot} title="Saved Capture" />
+                ) : (
+                  <div className="flex min-h-[260px] items-center justify-center rounded-xl border border-gray-200 bg-white p-6 text-center">
+                    <p className="text-sm text-gray-500">
+                      {error
+                        ? 'Screenshot not available for this history record.'
+                        : selectedEntry?.screenshotId
+                          ? 'Loading the saved screenshot...'
+                          : 'Screenshot not available for this history record.'}
+                    </p>
                   </div>
-                  <div>
-                    {screenshot
-                      ? <ScreenshotPreview key={screenshot.screenshotUrl} meta={screenshot} title="Latest Capture" />
-                      : (
-                        <div className="flex min-h-[260px] items-center justify-center rounded-xl border border-gray-200 bg-white p-6 text-center">
-                          {isBusy ? (
-                            <div className="flex items-center gap-2 text-sm text-blue-700" role="status">
-                              <Loader2 size={17} className="animate-spin" />
-                              Requesting the latest screenshot from the central Chrome browser...
-                            </div>
-                          ) : (
-                            <p className="text-sm text-gray-500">{error || 'The latest capture will appear here.'}</p>
-                          )}
-                        </div>
-                      )}
-                  </div>
-                </div>
+                )}
               </div>
             ) : !screenshot ? (
               <div className="bg-white border border-gray-200 rounded-xl shadow-card p-8 min-h-[420px] flex items-center justify-center">
