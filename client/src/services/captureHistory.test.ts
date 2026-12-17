@@ -16,27 +16,29 @@ describe('capture history storage', () => {
   it('saves a new URL without storing screenshot data', () => {
     const history = recordCaptureAttempt('https://example.com/path?query=1#section', '2026-02-01T10:00:00.000Z');
 
-    expect(history).toEqual([{
+    expect(history[0]).toMatchObject({
       url: 'https://example.com/path?query=1#section',
       hostname: 'example.com',
       lastAttemptedAt: '2026-02-01T10:00:00.000Z',
       status: 'pending',
       captureCount: 1,
-    }]);
+    });
     expect(localStorage.getItem('website-screenshot-capture-history')).not.toContain('data:image');
   });
 
-  it('updates the normalized URL instead of creating a duplicate and increments its count', () => {
-    recordCaptureAttempt('https://EXAMPLE.com', '2026-02-01T10:00:00.000Z');
+  it('creates an independent record for every capture of the same normalized URL', () => {
+    const first = recordCaptureAttempt('https://EXAMPLE.com', '2026-02-01T10:00:00.000Z');
     const history = recordCaptureAttempt('https://example.com/', '2026-02-02T10:00:00.000Z');
 
-    expect(history).toHaveLength(1);
+    expect(history).toHaveLength(2);
+    expect(new Set(history.map((entry) => entry.id)).size).toBe(2);
     expect(history[0]).toMatchObject({
       url: 'https://example.com/',
       lastAttemptedAt: '2026-02-02T10:00:00.000Z',
-      captureCount: 2,
+      captureCount: 1,
       status: 'pending',
     });
+    expect(history[1].id).toBe(first[0].id);
   });
 
   it('omits embedded credentials and authentication parameters from stored URLs', () => {
@@ -64,13 +66,22 @@ describe('capture history storage', () => {
   });
 
   it('updates entries to success and failure statuses', () => {
-    recordCaptureAttempt('https://success.example');
-    recordCaptureAttempt('https://failure.example');
+    const successEntry = recordCaptureAttempt('https://success.example')[0];
+    const failureEntry = recordCaptureAttempt('https://failure.example')[0];
 
-    updateCaptureHistoryStatus('https://success.example/', 'success');
-    updateCaptureHistoryStatus('https://failure.example/', 'failed');
+    updateCaptureHistoryStatus(successEntry.id, 'success', {
+      captureId: 'central-job-success',
+      width: 1200,
+      height: 2400,
+      capturedAt: '2026-02-01T10:00:00.000Z',
+      finalUrl: successEntry.url,
+      sourceUrl: successEntry.url,
+      warnings: [],
+    });
+    updateCaptureHistoryStatus(failureEntry.id, 'failed');
 
     expect(getCaptureHistory().find((entry) => entry.hostname === 'success.example')?.status).toBe('success');
+    expect(getCaptureHistory().find((entry) => entry.hostname === 'success.example')?.screenshotId).toBe(successEntry.id);
     expect(getCaptureHistory().find((entry) => entry.hostname === 'failure.example')?.status).toBe('failed');
   });
 
@@ -87,11 +98,28 @@ describe('capture history storage', () => {
   });
 
   it('deletes an individual history entry', () => {
-    recordCaptureAttempt('https://keep.example');
-    recordCaptureAttempt('https://delete.example');
+    const keep = recordCaptureAttempt('https://keep.example')[0];
+    const remove = recordCaptureAttempt('https://delete.example')[0];
 
-    expect(deleteCaptureHistoryEntry('https://delete.example')).toHaveLength(1);
+    expect(deleteCaptureHistoryEntry(remove.id)).toHaveLength(1);
     expect(getCaptureHistory()[0].hostname).toBe('keep.example');
+    expect(getCaptureHistory()[0].id).toBe(keep.id);
+  });
+
+  it('keeps screenshot references separate for records with the same URL', () => {
+    const first = recordCaptureAttempt('https://example.com')[0];
+    const second = recordCaptureAttempt('https://example.com')[0];
+    updateCaptureHistoryStatus(first.id, 'success', {
+      captureId: 'job-first', width: 100, height: 200, capturedAt: first.lastAttemptedAt,
+      finalUrl: first.url, sourceUrl: first.url, warnings: [],
+    });
+    updateCaptureHistoryStatus(second.id, 'success', {
+      captureId: 'job-second', width: 300, height: 400, capturedAt: second.lastAttemptedAt,
+      finalUrl: second.url, sourceUrl: second.url, warnings: [],
+    });
+
+    expect(getCaptureHistory().map((entry) => entry.screenshotId)).toEqual([second.id, first.id]);
+    expect(getCaptureHistory().map((entry) => entry.screenshot?.captureId)).toEqual(['job-second', 'job-first']);
   });
 
   it('clears all saved history', () => {

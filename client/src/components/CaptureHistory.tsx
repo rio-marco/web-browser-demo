@@ -3,8 +3,11 @@ import type { CaptureHistoryEntry } from '../types';
 
 interface CaptureHistoryProps {
   entries: CaptureHistoryEntry[];
+  selectedId: string | null;
+  disabled?: boolean;
+  onSelect: (entry: CaptureHistoryEntry) => void;
   onUseUrl: (url: string) => void;
-  onDelete: (url: string) => void;
+  onDelete: (entry: CaptureHistoryEntry) => void;
   onClear: () => void;
   onRefresh: () => void;
 }
@@ -16,7 +19,7 @@ function formatAttemptedAt(timestamp: string): string {
   }).format(new Date(timestamp));
 }
 
-export function CaptureHistory({ entries, onUseUrl, onDelete, onClear, onRefresh }: CaptureHistoryProps) {
+export function CaptureHistory({ entries, selectedId, disabled = false, onSelect, onUseUrl, onDelete, onClear, onRefresh }: CaptureHistoryProps) {
   return (
     <section className="mt-6 overflow-hidden rounded-xl border border-gray-200 bg-white shadow-card" aria-labelledby="history-heading">
       <div className="flex flex-col gap-3 border-b border-gray-100 px-5 py-4 sm:flex-row sm:items-center sm:justify-between md:px-6">
@@ -54,10 +57,19 @@ export function CaptureHistory({ entries, onUseUrl, onDelete, onClear, onRefresh
       ) : (
         <ul className="divide-y divide-gray-100">
           {entries.map((entry) => (
-            <li key={entry.url} className="flex flex-col gap-4 px-5 py-4 sm:flex-row sm:items-center sm:justify-between md:px-6">
-              <div className="min-w-0 flex-1">
+            <li key={entry.id} className={`flex flex-col gap-4 px-5 py-4 sm:flex-row sm:items-center sm:justify-between md:px-6 ${selectedId === entry.id ? 'bg-blue-50/70' : ''}`}>
+              <button
+                type="button"
+                onClick={() => onSelect(entry)}
+                disabled={disabled}
+                aria-pressed={selectedId === entry.id}
+                aria-label={`Select ${entry.hostname} capture`}
+                className="min-w-0 flex-1 rounded-lg text-left disabled:cursor-not-allowed"
+              >
+                <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <h3 className="text-sm font-semibold text-gray-900">{entry.hostname}</h3>
+                  {selectedId === entry.id && <span className="rounded-full bg-blue-100 px-2 py-0.5 text-xs font-medium text-blue-800">Selected</span>}
                   <span className={`inline-flex rounded-full px-2 py-0.5 text-xs font-medium ${
                     entry.status === 'success'
                       ? 'bg-green-100 text-green-800'
@@ -72,8 +84,10 @@ export function CaptureHistory({ entries, onUseUrl, onDelete, onClear, onRefresh
                 <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-gray-500">
                   <span>Last attempted: {formatAttemptedAt(entry.lastAttemptedAt)}</span>
                   <span>{entry.captureCount} {entry.captureCount === 1 ? 'attempt' : 'attempts'}</span>
+                  {entry.screenshotId && <span>Screenshot saved</span>}
                 </div>
-              </div>
+                </div>
+              </button>
               <div className="flex shrink-0 items-center gap-2">
                 <button
                   type="button"
@@ -84,7 +98,7 @@ export function CaptureHistory({ entries, onUseUrl, onDelete, onClear, onRefresh
                 </button>
                 <button
                   type="button"
-                  onClick={() => onDelete(entry.url)}
+                  onClick={() => onDelete(entry)}
                   aria-label={`Delete ${entry.hostname} from history`}
                   className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-gray-300 text-gray-600 hover:bg-gray-50 hover:text-red-700"
                 >

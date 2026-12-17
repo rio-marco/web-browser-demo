@@ -1,7 +1,11 @@
-import type { CaptureHistoryEntry, CaptureHistoryStatus } from '../types';
+import type { CaptureHistoryEntry, CaptureHistoryStatus, SavedScreenshotMeta } from '../types';
 
 const STORAGE_KEY = 'website-screenshot-capture-history';
 const SENSITIVE_PARAMETER = /token|secret|password|passwd|credential|authorization|authentication|authcode|api[_-]?key|signature|jwt|assertion|session|verifier|(^|[_-])auth([_-]|$)/i;
+
+function createId(): string {
+  return globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
 
 function normalizeUrl(url: string): URL {
   const parsed = new URL(url);
@@ -34,17 +38,36 @@ function sortByLatestAttempt(entries: CaptureHistoryEntry[]): CaptureHistoryEntr
   return entries.sort((a, b) => Date.parse(b.lastAttemptedAt) - Date.parse(a.lastAttemptedAt));
 }
 
+function isSavedScreenshotMeta(value: unknown): value is NonNullable<CaptureHistoryEntry['screenshot']> {
+  if (!value || typeof value !== 'object') return false;
+  const screenshot = value as Record<string, unknown>;
+  return typeof screenshot.captureId === 'string'
+    && typeof screenshot.width === 'number'
+    && Number.isFinite(screenshot.width)
+    && typeof screenshot.height === 'number'
+    && Number.isFinite(screenshot.height)
+    && typeof screenshot.capturedAt === 'string'
+    && !Number.isNaN(Date.parse(screenshot.capturedAt))
+    && typeof screenshot.finalUrl === 'string'
+    && typeof screenshot.sourceUrl === 'string'
+    && Array.isArray(screenshot.warnings)
+    && screenshot.warnings.every((warning) => typeof warning === 'string');
+}
+
 function isCaptureHistoryEntry(value: unknown): value is CaptureHistoryEntry {
   if (!value || typeof value !== 'object') return false;
   const entry = value as Record<string, unknown>;
   return typeof entry.url === 'string'
+    && (entry.id === undefined || (typeof entry.id === 'string' && entry.id.length > 0))
     && typeof entry.hostname === 'string'
     && typeof entry.lastAttemptedAt === 'string'
     && !Number.isNaN(Date.parse(entry.lastAttemptedAt))
     && (entry.status === 'pending' || entry.status === 'success' || entry.status === 'failed')
     && typeof entry.captureCount === 'number'
     && Number.isInteger(entry.captureCount)
-    && entry.captureCount > 0;
+    && entry.captureCount > 0
+    && (entry.screenshotId === undefined || typeof entry.screenshotId === 'string')
+    && (entry.screenshot === undefined || isSavedScreenshotMeta(entry.screenshot));
 }
 
 function saveHistory(entries: CaptureHistoryEntry[]): CaptureHistoryEntry[] {
@@ -67,16 +90,21 @@ export function getCaptureHistory(): CaptureHistoryEntry[] {
     throw new Error('Saved capture history has an invalid format. Clear browser storage to continue.');
   }
 
-  return sortByLatestAttempt(parsed.map(({ url, lastAttemptedAt, status, captureCount }) => {
+  const entries = parsed.map(({ id, url, lastAttemptedAt, status, captureCount, screenshotId, screenshot }) => {
     const normalizedUrl = normalizeUrl(url);
     return {
+      id: id || createId(),
       url: normalizedUrl.toString(),
       hostname: normalizedUrl.hostname,
       lastAttemptedAt,
       status,
       captureCount,
+      ...(screenshotId ? { screenshotId } : {}),
+      ...(screenshot ? { screenshot } : {}),
     };
-  }));
+  });
+  if (entries.some((entry, index) => !parsed[index].id)) saveHistory(entries);
+  return sortByLatestAttempt(entries);
 }
 
 export function loadCaptureHistory(): CaptureHistoryEntry[] {
@@ -88,42 +116,53 @@ export function loadCaptureHistory(): CaptureHistoryEntry[] {
 }
 
 export function recordCaptureAttempt(url: string, attemptedAt = new Date().toISOString()): CaptureHistoryEntry[] {
+  return createCaptureHistoryRecord(url, attemptedAt).entries;
+}
+
+export function createCaptureHistoryRecord(
+  url: string,
+  attemptedAt = new Date().toISOString(),
+): { entries: CaptureHistoryEntry[]; entry: CaptureHistoryEntry } {
   const normalizedUrl = normalizeUrl(url);
   const currentHistory = getCaptureHistory();
-  const existingEntry = currentHistory.find((entry) => entry.url === normalizedUrl.toString());
-  const updatedEntry: CaptureHistoryEntry = {
+  const entry: CaptureHistoryEntry = {
+    id: createId(),
     url: normalizedUrl.toString(),
     hostname: normalizedUrl.hostname,
     lastAttemptedAt: attemptedAt,
     status: 'pending',
-    captureCount: existingEntry ? existingEntry.captureCount + 1 : 1,
+    captureCount: 1,
   };
 
-  return saveHistory([
-    updatedEntry,
-    ...currentHistory.filter((entry) => entry.url !== updatedEntry.url),
-  ]);
+  return { entries: saveHistory([entry, ...currentHistory]), entry };
 }
 
 export function updateCaptureHistoryStatus(
-  url: string,
+  id: string,
   status: Exclude<CaptureHistoryStatus, 'pending'>,
+  screenshot?: SavedScreenshotMeta,
 ): CaptureHistoryEntry[] {
-  const normalizedUrl = normalizeUrl(url).toString();
   const currentHistory = getCaptureHistory();
   let foundEntry = false;
   const updatedHistory = currentHistory.map((entry) => {
-    if (entry.url !== normalizedUrl) return entry;
+    if (entry.id !== id) return entry;
     foundEntry = true;
-    return { ...entry, status };
+    const updatedEntry = { ...entry, status };
+    if (screenshot) {
+      updatedEntry.screenshotId = id;
+      updatedEntry.screenshot = screenshot;
+    } else {
+      delete updatedEntry.screenshotId;
+      delete updatedEntry.screenshot;
+    }
+    return updatedEntry;
   });
-  if (!foundEntry) throw new Error('Capture history entry could not be found.');
+  if (!foundEntry) throw new Error('Capture history record could not be found.');
   return saveHistory(updatedHistory);
 }
 
-export function deleteCaptureHistoryEntry(url: string): CaptureHistoryEntry[] {
-  const normalizedUrl = normalizeUrl(url).toString();
-  return saveHistory(getCaptureHistory().filter((entry) => entry.url !== normalizedUrl));
+export function deleteCaptureHistoryEntry(id: string): CaptureHistoryEntry[] {
+  return saveHistory(getCaptureHistory().filter((entry) => entry.id !== id));
 }
 
 export function clearCaptureHistory(): CaptureHistoryEntry[] {

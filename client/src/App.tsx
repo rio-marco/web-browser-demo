@@ -11,16 +11,18 @@ import {
 } from './services/api';
 import {
   clearCaptureHistory,
+  createCaptureHistoryRecord,
   deleteCaptureHistoryEntry,
   getCaptureHistory,
   loadCaptureHistory,
-  recordCaptureAttempt,
   updateCaptureHistoryStatus,
 } from './services/captureHistory';
-import type { CentralCaptureJob, CentralCaptureStatus, ScreenshotMeta } from './types';
+import { deleteCaptureScreenshots, getCaptureScreenshot, saveCaptureScreenshot } from './services/screenshotStorage';
+import type { CaptureHistoryEntry, CentralCaptureJob, CentralCaptureStatus, ScreenshotMeta, SavedScreenshotMeta } from './types';
 import { validateHttpUrl } from './utils/url';
 
 type CapturePhase = 'idle' | 'capturing' | 'refreshing' | 'result' | 'failed';
+type CaptureOptions = { refreshing?: boolean; createHistoryRecord?: boolean };
 
 const initialConnectionStatus: CentralCaptureStatus = {
   backendConnected: false,
@@ -31,10 +33,25 @@ const initialConnectionStatus: CentralCaptureStatus = {
 
 const wait = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
 
+function createScreenshotMeta(
+  captureId: string,
+  screenshotUrl: string,
+  width: number,
+  height: number,
+  capturedAt: string,
+  finalUrl: string,
+  sourceUrl: string,
+  warnings: string[],
+): ScreenshotMeta {
+  return { captureId, screenshotUrl, width, height, capturedAt, finalUrl, sourceUrl, warnings };
+}
+
 export default function App() {
   const [url, setUrl] = useState('');
   const [phase, setPhase] = useState<CapturePhase>('idle');
   const [screenshot, setScreenshot] = useState<ScreenshotMeta | null>(null);
+  const [previousScreenshot, setPreviousScreenshot] = useState<ScreenshotMeta | null>(null);
+  const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [history, setHistory] = useState(loadCaptureHistory);
@@ -42,6 +59,8 @@ export default function App() {
   const [job, setJob] = useState<CentralCaptureJob | null>(null);
   const ownerToken = useRef<string | null>(null);
   const activeJobId = useRef<string | null>(null);
+  const captureInFlight = useRef(false);
+  const selectionSequence = useRef(0);
   const isBusy = phase === 'capturing' || phase === 'refreshing';
 
   useEffect(() => {
@@ -66,21 +85,34 @@ export default function App() {
     if (screenshot?.screenshotUrl.startsWith('blob:')) URL.revokeObjectURL(screenshot.screenshotUrl);
   }, [screenshot]);
 
-  const runCapture = async (captureUrl: string, refreshing = false) => {
+  useEffect(() => () => {
+    if (previousScreenshot?.screenshotUrl.startsWith('blob:')) URL.revokeObjectURL(previousScreenshot.screenshotUrl);
+  }, [previousScreenshot]);
+
+  const runCapture = async (captureUrl: string, options: CaptureOptions = {}) => {
+    if (captureInFlight.current) return;
+    captureInFlight.current = true;
     setUrl(captureUrl);
     setError(null);
     setNotice(null);
     ownerToken.current = null;
     activeJobId.current = null;
     setJob(null);
-    try {
-      setHistory(recordCaptureAttempt(captureUrl));
-    } catch (historyError: unknown) {
-      setError(historyError instanceof Error ? `Could not save capture history: ${historyError.message}` : 'Could not save capture history.');
-      return;
+
+    let entryId: string | null = null;
+    if (options.createHistoryRecord !== false) {
+      try {
+        const result = createCaptureHistoryRecord(captureUrl);
+        entryId = result.entry.id;
+        setHistory(result.entries);
+      } catch (historyError: unknown) {
+        captureInFlight.current = false;
+        setError(historyError instanceof Error ? `Could not save capture history: ${historyError.message}` : 'Could not save capture history.');
+        return;
+      }
     }
 
-    setPhase(refreshing ? 'refreshing' : 'capturing');
+    setPhase(options.refreshing ? 'refreshing' : 'capturing');
     let captureJob: CentralCaptureJob | undefined;
     try {
       captureJob = await createCentralCaptureJob(captureUrl);
@@ -100,38 +132,74 @@ export default function App() {
 
       const image = await getCentralCaptureImage(captureJob.jobId, captureJob.ownerToken);
       const screenshotUrl = URL.createObjectURL(image);
-      setScreenshot({
-        captureId: captureJob.jobId,
+      const screenshotMeta = createScreenshotMeta(
+        captureJob.jobId,
         screenshotUrl,
-        width: latest.width || 0,
-        height: latest.height || 0,
-        capturedAt: latest.capturedAt || new Date().toISOString(),
-        finalUrl: latest.finalUrl || captureUrl,
-        sourceUrl: latest.sourceUrl,
-        warnings: latest.warnings,
-      });
+        latest.width || 0,
+        latest.height || 0,
+        latest.capturedAt || new Date().toISOString(),
+        latest.finalUrl || captureUrl,
+        latest.sourceUrl,
+        latest.warnings,
+      );
+      setScreenshot(screenshotMeta);
       setPhase('result');
-      try {
-        setHistory(updateCaptureHistoryStatus(captureUrl, 'success'));
-        setNotice(refreshing
+
+      let savedMeta: SavedScreenshotMeta | undefined;
+      let persistenceWarning: string | null = null;
+      if (entryId) {
+        try {
+          await saveCaptureScreenshot(entryId, image);
+          savedMeta = {
+            captureId: screenshotMeta.captureId,
+            width: screenshotMeta.width,
+            height: screenshotMeta.height,
+            capturedAt: screenshotMeta.capturedAt,
+            finalUrl: screenshotMeta.finalUrl,
+            sourceUrl: screenshotMeta.sourceUrl,
+            warnings: screenshotMeta.warnings,
+          };
+        } catch (storageError: unknown) {
+          const isQuotaError = storageError instanceof Error && storageError.name === 'QuotaExceededError';
+          persistenceWarning = isQuotaError
+            ? 'Screenshot captured, but browser screenshot storage is full. Delete some history records or free browser storage and retry.'
+            : storageError instanceof Error
+              ? `Screenshot captured, but it could not be saved in browser storage: ${storageError.message}`
+              : 'Screenshot captured, but it could not be saved in browser storage. Browser storage may be full.';
+        }
+        try {
+          setHistory(updateCaptureHistoryStatus(entryId, 'success', savedMeta));
+        } catch (historyError: unknown) {
+          setError(historyError instanceof Error ? `Screenshot captured, but history could not be updated: ${historyError.message}` : 'Screenshot captured, but history could not be updated.');
+          return;
+        }
+      }
+
+      if (persistenceWarning) {
+        setError(persistenceWarning);
+      } else {
+        setNotice(options.refreshing
           ? 'A new screenshot was captured by the central Chrome browser.'
           : 'Screenshot captured by the central Chrome browser.');
-      } catch (historyError: unknown) {
-        setError(historyError instanceof Error ? `Screenshot captured, but history could not be updated: ${historyError.message}` : 'Screenshot captured, but history could not be updated.');
       }
     } catch (captureError: unknown) {
-      setPhase(screenshot ? 'result' : 'failed');
+      setPhase(screenshot || previousScreenshot ? 'result' : 'failed');
       const captureMessage = captureError instanceof Error ? captureError.message : 'Central screenshot capture failed.';
-      try {
-        setHistory(updateCaptureHistoryStatus(captureUrl, 'failed'));
+      if (entryId) {
+        try {
+          setHistory(updateCaptureHistoryStatus(entryId, 'failed'));
+          setError(captureMessage);
+        } catch (historyError: unknown) {
+          const historyMessage = historyError instanceof Error ? historyError.message : 'Capture history could not be updated.';
+          setError(`${captureMessage} History update failed: ${historyMessage}`);
+        }
+      } else {
         setError(captureMessage);
-      } catch (historyError: unknown) {
-        const historyMessage = historyError instanceof Error ? historyError.message : 'Capture history could not be updated.';
-        setError(`${captureMessage} History update failed: ${historyMessage}`);
       }
     } finally {
       ownerToken.current = null;
       activeJobId.current = null;
+      captureInFlight.current = false;
     }
   };
 
@@ -143,13 +211,54 @@ export default function App() {
       setNotice(null);
       return;
     }
+    setSelectedHistoryId(null);
+    setPreviousScreenshot(null);
     await runCapture(validated.value);
   };
 
   const handleRefresh = async () => {
-    const refreshUrl = screenshot?.sourceUrl || url;
-    const validated = validateHttpUrl(refreshUrl);
-    if (validated.ok) await runCapture(validated.value, true);
+    const validated = validateHttpUrl(url);
+    if (validated.ok) await runCapture(validated.value, { refreshing: true, createHistoryRecord: true });
+  };
+
+  const handleSelectHistory = async (entry: CaptureHistoryEntry) => {
+    if (captureInFlight.current) return;
+    const sequence = ++selectionSequence.current;
+    const capturePromise = runCapture(entry.url, { refreshing: true, createHistoryRecord: false });
+    setUrl(entry.url);
+    setSelectedHistoryId(entry.id);
+    setPreviousScreenshot(null);
+    setScreenshot(null);
+    setError(null);
+    setNotice(null);
+
+    if (entry.screenshotId) {
+      try {
+        const savedImage = await getCaptureScreenshot(entry.screenshotId);
+        if (sequence !== selectionSequence.current) return;
+        if (savedImage) {
+          const meta = entry.screenshot;
+          setPreviousScreenshot(createScreenshotMeta(
+            meta?.captureId || entry.id,
+            URL.createObjectURL(savedImage),
+            meta?.width || 0,
+            meta?.height || 0,
+            meta?.capturedAt || entry.lastAttemptedAt,
+            meta?.finalUrl || entry.url,
+            meta?.sourceUrl || entry.url,
+            meta?.warnings || [],
+          ));
+        } else {
+          setError('The screenshot for this history record is no longer available in browser storage.');
+        }
+      } catch (storageError: unknown) {
+        if (sequence === selectionSequence.current) {
+          setError(storageError instanceof Error ? `Could not load the saved screenshot: ${storageError.message}` : 'Could not load the saved screenshot.');
+        }
+      }
+    }
+
+    await capturePromise;
   };
 
   const handleCancel = async () => {
@@ -162,9 +271,19 @@ export default function App() {
     }
   };
 
-  const handleDeleteHistoryEntry = (historyUrl: string) => {
+  const handleDeleteHistoryEntry = (entry: CaptureHistoryEntry) => {
     try {
-      setHistory(deleteCaptureHistoryEntry(historyUrl));
+      setHistory(deleteCaptureHistoryEntry(entry.id));
+      if (entry.screenshotId) {
+        void deleteCaptureScreenshots([entry.screenshotId]).catch((storageError: unknown) => {
+          setError(storageError instanceof Error ? `History was deleted, but its saved screenshot could not be removed: ${storageError.message}` : 'History was deleted, but its saved screenshot could not be removed.');
+        });
+      }
+      if (selectedHistoryId === entry.id) {
+        selectionSequence.current += 1;
+        setSelectedHistoryId(null);
+        setPreviousScreenshot(null);
+      }
     } catch (historyError: unknown) {
       setError(historyError instanceof Error ? `Could not delete history entry: ${historyError.message}` : 'Could not delete history entry.');
     }
@@ -173,7 +292,14 @@ export default function App() {
   const handleClearHistory = () => {
     if (!window.confirm('Clear all capture history? This cannot be undone.')) return;
     try {
+      const screenshotIds = history.flatMap((entry) => entry.screenshotId ? [entry.screenshotId] : []);
       setHistory(clearCaptureHistory());
+      void deleteCaptureScreenshots(screenshotIds).catch((storageError: unknown) => {
+        setError(storageError instanceof Error ? `History was cleared, but saved screenshots could not be removed: ${storageError.message}` : 'History was cleared, but saved screenshots could not be removed.');
+      });
+      selectionSequence.current += 1;
+      setSelectedHistoryId(null);
+      setPreviousScreenshot(null);
     } catch (historyError: unknown) {
       setError(historyError instanceof Error ? `Could not clear history: ${historyError.message}` : 'Could not clear history.');
     }
@@ -186,6 +312,8 @@ export default function App() {
       setError(historyError instanceof Error ? `Could not refresh capture history: ${historyError.message}` : 'Could not refresh capture history.');
     }
   };
+
+  const selectedEntry = history.find((entry) => entry.id === selectedHistoryId);
 
   return (
     <div className="min-h-screen bg-[#f7f8fa] text-gray-900">
@@ -271,7 +399,56 @@ export default function App() {
           </div>
 
           <div className="lg:col-span-7">
-            {!screenshot ? (
+            {selectedHistoryId ? (
+              <div className="space-y-4">
+                <div className="bg-white border border-gray-200 rounded-xl shadow-card p-4 md:p-5">
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-gray-500 uppercase tracking-wide">Comparing capture history</div>
+                      <div className="mt-1 break-all text-sm text-gray-900">{selectedEntry?.url || url}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleRefresh}
+                      disabled={isBusy}
+                      className="inline-flex items-center gap-2 self-start rounded-lg border border-gray-300 bg-white px-3.5 py-2 text-sm font-medium text-gray-800 hover:bg-gray-50 disabled:opacity-60"
+                    >
+                      <RefreshCw size={15} className={phase === 'refreshing' ? 'animate-spin' : ''} />
+                      {phase === 'refreshing' ? 'Refreshing...' : 'Refresh'}
+                    </button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  <div>
+                    {previousScreenshot
+                      ? <ScreenshotPreview key={previousScreenshot.screenshotUrl} meta={previousScreenshot} title="Previous Capture" />
+                      : (
+                        <div className="flex min-h-[260px] items-center justify-center rounded-xl border border-gray-200 bg-white p-6 text-center">
+                          <p className="text-sm text-gray-500">
+                            {selectedEntry?.screenshotId ? 'Loading the saved screenshot...' : 'No saved screenshot is available for this history record.'}
+                          </p>
+                        </div>
+                      )}
+                  </div>
+                  <div>
+                    {screenshot
+                      ? <ScreenshotPreview key={screenshot.screenshotUrl} meta={screenshot} title="Latest Capture" />
+                      : (
+                        <div className="flex min-h-[260px] items-center justify-center rounded-xl border border-gray-200 bg-white p-6 text-center">
+                          {isBusy ? (
+                            <div className="flex items-center gap-2 text-sm text-blue-700" role="status">
+                              <Loader2 size={17} className="animate-spin" />
+                              Requesting the latest screenshot from the central Chrome browser...
+                            </div>
+                          ) : (
+                            <p className="text-sm text-gray-500">{error || 'The latest capture will appear here.'}</p>
+                          )}
+                        </div>
+                      )}
+                  </div>
+                </div>
+              </div>
+            ) : !screenshot ? (
               <div className="bg-white border border-gray-200 rounded-xl shadow-card p-8 min-h-[420px] flex items-center justify-center">
                 <div className="text-center max-w-sm">
                   <div className="mx-auto mb-4 inline-flex h-14 w-14 items-center justify-center rounded-2xl bg-gray-100 text-gray-500">
@@ -312,7 +489,7 @@ export default function App() {
                     </div>
                   )}
                 </div>
-                <ScreenshotPreview key={screenshot.screenshotUrl} meta={screenshot} />
+                <ScreenshotPreview key={screenshot.screenshotUrl} meta={screenshot} title="Latest Capture" />
               </div>
             )}
           </div>
@@ -320,6 +497,9 @@ export default function App() {
 
         <CaptureHistory
           entries={history}
+          selectedId={selectedHistoryId}
+          disabled={isBusy}
+          onSelect={(entry) => void handleSelectHistory(entry)}
           onUseUrl={setUrl}
           onDelete={handleDeleteHistoryEntry}
           onClear={handleClearHistory}
@@ -327,7 +507,7 @@ export default function App() {
         />
 
         <footer className="mt-8 text-xs text-gray-400">
-          Central capture is limited to operator-approved Gmail message URLs. Screenshots are held in memory temporarily and delivered only to the requesting browser.
+          Central capture is limited to operator-approved Gmail message URLs. Screenshots are held temporarily in browser storage and delivered only to the requesting browser.
         </footer>
       </div>
     </div>

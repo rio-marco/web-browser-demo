@@ -83,10 +83,23 @@ export interface CentralCaptureJob {
 
 export type CaptureHistoryStatus = 'pending' | 'success' | 'failed';
 
+export interface SavedScreenshotMeta {
+  captureId: string;
+  width: number;
+  height: number;
+  capturedAt: string;
+  finalUrl: string;
+  sourceUrl: string;
+  warnings: string[];
+}
+
 export interface CaptureHistoryEntry {
+  id: string;
   url: string;
   hostname: string;
   lastAttemptedAt: string;
   status: CaptureHistoryStatus;
   captureCount: number;
+  screenshotId?: string;
+  screenshot?: SavedScreenshotMeta;
 }
