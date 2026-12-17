@@ -12,7 +12,7 @@ The React app accepts public HTTP and HTTPS website URLs. The Node.js server que
 ## What it does
 1. Validates public HTTP/HTTPS website URLs and safely preserves paths, queries, and fragments.
 2. Processes remote requests sequentially through a bounded central job queue and uses the operator's existing Chrome profile.
-3. Opens a dedicated capture tab in central Chrome, detects login state with a modular detector, prepares the page, and captures with CDP.
+3. Reuses the most recently active matching tab or creates an inactive temporary tab, detects login state, prepares the page, and captures with CDP.
 4. Returns each PNG only to its requesting browser using a per-job capability token. Image bytes stay in memory briefly and expire automatically.
 5. Keeps capture history locally in each requesting browser. It stores URL/attempt metadata, never screenshot data.
 6. Keeps the Playwright URL preparation workflow in the backend for internal/optional use:
@@ -21,6 +21,8 @@ The React app accepts public HTTP and HTTPS website URLs. The Node.js server que
    - Load lazy images by scrolling through the page
    - Verify full-page capture readiness
 7. Displays the real PNG in the preview UI (zoom/fit controls).
+
+Central Chrome preparation expands native details, accessible/Bootstrap disclosure controls, and clearly labeled Show More / Read More buttons only when they can be classified safely. It scrolls within bounded limits for lazy content and images, waits for animations and layout stabilization, and restores the original scroll position. Action-like controls and controls inside forms are left unchanged.
 
 ## Project structure
 ```text
@@ -67,7 +69,7 @@ Copy `.env.example` to `.env` and set at least:
 - `CAPTURE_ALLOWED_CLIENT_CIDRS` – trusted client network CIDRs (default includes `192.168.0.0/24` and loopback).
 - `EXTENSION_BRIDGE_HOST` / `EXTENSION_BRIDGE_PORT` – loopback listener only; default `127.0.0.1:3002`.
 - `EXTENSION_BRIDGE_TOKEN` – random secret of at least 32 characters, shared only with the central extension's options page. Generate with `openssl rand -hex 32`.
-- `CAPTURE_JOB_TIMEOUT_MS` – whole queue + capture timeout (default 120 seconds).
+- `CAPTURE_JOB_TIMEOUT_MS` – whole queue + capture timeout (default 120 seconds); the extension applies smaller per-stage deadlines and returns stage-specific failures instead of extending this limit.
 - `CAPTURE_QUEUE_MAX_SIZE`, `CAPTURE_JOB_RETENTION_MS`, `CAPTURE_MAX_RETAINED_JOBS`, `CAPTURE_MAX_MEMORY_BYTES`, `MAX_SCREENSHOT_BYTES`.
 - Legacy internal Playwright settings: `HEADLESS`, `NAVIGATION_TIMEOUT_MS`, `IMAGE_LOAD_TIMEOUT_MS`, `SCREENSHOT_TIMEOUT_MS`, `MAX_PAGE_HEIGHT_PX`, `MAX_CONCURRENT_SESSIONS`, `SESSION_EXPIRATION_MS`, and `SCREENSHOT_DIR`.
 - `CLIENT_ORIGIN` remains a compatibility fallback when `ALLOWED_FRONTEND_ORIGINS` is unset.
@@ -122,7 +124,7 @@ These Playwright endpoints remain available only to local server tools and tests
 - Every queued job has a unique owner capability. Status, cancellation, and image delivery require that capability, preventing other browser sessions from retrieving the result.
 - The extension bridge binds to loopback, authenticates the extension using a random token, and is not reachable over the LAN.
 - Jobs are serialized against one browser, time out, can be cancelled, and expire. Screenshot bytes are memory-only and are not written to screenshot files or localStorage.
-- Do not log email content, cookies, Gmail credentials, or the extension token.
+- Central capture diagnostics include request/job IDs, stage, tab ID when known, elapsed time, and status/error codes. They do not include page URLs, DOM text, screenshots, cookies, Gmail credentials, or the extension token.
 - The LAN CIDR is the trust boundary: anyone on that configured network can submit capture URLs. Do not submit protected or sensitive pages that should not be shared with those users.
 
 ## Limitations and deployment

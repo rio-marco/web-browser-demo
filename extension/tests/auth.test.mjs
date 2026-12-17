@@ -17,6 +17,7 @@ describe('Chrome extension package', () => {
       ...manifest.content_scripts.flatMap((item) => item.js),
       'src/auth.js',
       'src/tabMatching.js',
+      'src/pagePreparation.js',
       manifest.options_page,
     ]) {
       await assert.doesNotReject(readFile(path.join(extensionRoot, script)));

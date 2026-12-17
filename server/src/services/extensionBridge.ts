@@ -4,6 +4,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { config } from '../config/env.js';
 import {
   type ExtensionCaptureResult,
+  receiveExtensionAcknowledgement,
   receiveExtensionProgress,
   receiveExtensionResult,
   setExtensionConnection,
@@ -11,6 +12,10 @@ import {
 
 function parseJobResult(message: Record<string, unknown>): ExtensionCaptureResult | undefined {
   if (typeof message.jobId !== 'string') return undefined;
+  const captureRequestId = typeof message.captureRequestId === 'string'
+    && /^[A-Za-z0-9_-]{1,80}$/.test(message.captureRequestId)
+    ? message.captureRequestId
+    : undefined;
   const result = message.result && typeof message.result === 'object'
     ? message.result as Record<string, unknown>
     : undefined;
@@ -20,6 +25,7 @@ function parseJobResult(message: Record<string, unknown>): ExtensionCaptureResul
   if (result) {
     return {
       jobId: message.jobId,
+      captureRequestId,
       result: {
         dataUrl: typeof result.dataUrl === 'string' ? result.dataUrl : '',
         width: typeof result.width === 'number' ? result.width : 0,
@@ -33,13 +39,14 @@ function parseJobResult(message: Record<string, unknown>): ExtensionCaptureResul
   if (error) {
     return {
       jobId: message.jobId,
+      captureRequestId,
       error: {
         code: typeof error.code === 'string' ? error.code : undefined,
         message: typeof error.message === 'string' ? error.message : undefined,
       },
     };
   }
-  return { jobId: message.jobId, error: { code: 'INVALID_RESPONSE' } };
+  return { jobId: message.jobId, captureRequestId, error: { code: 'INVALID_RESPONSE' } };
 }
 
 function isValidToken(candidate: unknown): candidate is string {
@@ -57,6 +64,13 @@ export async function startExtensionBridge() {
     throw new Error('The Chrome extension bridge must bind to loopback and must not be exposed to the network.');
   }
 
+  console.info('[central-capture]', {
+    captureRequestId: undefined,
+    queueJobId: undefined,
+    stage: 'bridge.listen',
+    elapsedMs: 0,
+    status: 'started',
+  });
   const wss = new WebSocketServer({
     host: config.extensionBridgeHost,
     port: config.extensionBridgePort,
@@ -73,11 +87,43 @@ export async function startExtensionBridge() {
       resolve();
     });
   });
-  wss.on('error', (error) => console.error('[extension bridge]', error.message));
+  console.info('[central-capture]', {
+    captureRequestId: undefined,
+    queueJobId: undefined,
+    stage: 'bridge.listen',
+    elapsedMs: 0,
+    status: 'completed',
+  });
+  wss.on('error', () => console.error('[central-capture]', {
+    captureRequestId: undefined,
+    queueJobId: undefined,
+    stage: 'bridge.listen',
+    elapsedMs: 0,
+    status: 'failed',
+    errorCode: 'BRIDGE_LISTENER_ERROR',
+  }));
 
   wss.on('connection', (socket) => {
     let authenticated = false;
-    const authTimeout = setTimeout(() => socket.close(4001, 'Authentication required'), 5000);
+    const connectedAt = Date.now();
+    console.info('[central-capture]', {
+      captureRequestId: undefined,
+      queueJobId: undefined,
+      stage: 'bridge.connection',
+      elapsedMs: 0,
+      status: 'started',
+    });
+    const authTimeout = setTimeout(() => {
+      console.error('[central-capture]', {
+        captureRequestId: undefined,
+        queueJobId: undefined,
+        stage: 'bridge.authentication',
+        elapsedMs: Date.now() - connectedAt,
+        status: 'failed',
+        errorCode: 'BRIDGE_AUTH_TIMEOUT',
+      });
+      socket.close(4001, 'Authentication required');
+    }, 5000);
 
     socket.on('message', (raw) => {
       let message: Record<string, unknown>;
@@ -90,6 +136,14 @@ export async function startExtensionBridge() {
 
       if (!authenticated) {
         if (message.type !== 'AUTH' || !isValidToken(message.token)) {
+          console.error('[central-capture]', {
+            captureRequestId: undefined,
+            queueJobId: undefined,
+            stage: 'bridge.authentication',
+            elapsedMs: Date.now() - connectedAt,
+            status: 'failed',
+            errorCode: 'BRIDGE_AUTH_FAILED',
+          });
           socket.close(4003, 'Unauthorized');
           return;
         }
@@ -101,16 +155,39 @@ export async function startExtensionBridge() {
           if (socket.readyState !== WebSocket.OPEN) throw new Error('Extension bridge is not open.');
           socket.send(JSON.stringify(outgoing));
         });
+        console.info('[central-capture]', {
+          captureRequestId: undefined,
+          queueJobId: undefined,
+          stage: 'bridge.authentication',
+          elapsedMs: Date.now() - connectedAt,
+          status: 'completed',
+        });
         socket.send(JSON.stringify({ type: 'BRIDGE_READY' }));
         return;
       }
 
+      if (message.type === 'JOB_RECEIVED' && typeof message.jobId === 'string') {
+        receiveExtensionAcknowledgement(
+          message.jobId,
+          typeof message.captureRequestId === 'string' ? message.captureRequestId : undefined,
+        );
+        return;
+      }
       if (message.type === 'PING') {
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'PONG' }));
         return;
       }
       if (message.type === 'JOB_PROGRESS' && typeof message.jobId === 'string' && typeof message.progress === 'string') {
-        receiveExtensionProgress(message.jobId, message.progress);
+        receiveExtensionProgress(message.jobId, message.progress, {
+          captureRequestId: typeof message.captureRequestId === 'string' ? message.captureRequestId : undefined,
+          stage: typeof message.stage === 'string' ? message.stage : undefined,
+          status: message.status === 'started' || message.status === 'completed' || message.status === 'failed'
+            ? message.status
+            : undefined,
+          tabId: Number.isInteger(message.tabId) ? Number(message.tabId) : undefined,
+          elapsedMs: Number.isFinite(message.elapsedMs) ? Number(message.elapsedMs) : undefined,
+          errorCode: typeof message.errorCode === 'string' ? message.errorCode : undefined,
+        });
         return;
       }
       if (message.type === 'JOB_RESULT' && typeof message.jobId === 'string') {
@@ -121,12 +198,30 @@ export async function startExtensionBridge() {
 
     socket.on('close', () => {
       clearTimeout(authTimeout);
+      if (authenticated) {
+        console.warn('[central-capture]', {
+          captureRequestId: undefined,
+          queueJobId: undefined,
+          stage: 'bridge.connection',
+          elapsedMs: Date.now() - connectedAt,
+          status: 'failed',
+          errorCode: 'CENTRAL_EXTENSION_DISCONNECTED',
+        });
+      }
       if (activeSocket === socket) {
         activeSocket = undefined;
         setExtensionConnection(undefined);
       }
     });
     socket.on('error', () => {
+      console.error('[central-capture]', {
+        captureRequestId: undefined,
+        queueJobId: undefined,
+        stage: 'bridge.connection',
+        elapsedMs: Date.now() - connectedAt,
+        status: 'failed',
+        errorCode: 'BRIDGE_SOCKET_ERROR',
+      });
       if (activeSocket === socket) {
         activeSocket = undefined;
         setExtensionConnection(undefined);

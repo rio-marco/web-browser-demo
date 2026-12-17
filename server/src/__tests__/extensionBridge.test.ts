@@ -57,11 +57,32 @@ describe('private extension bridge', () => {
 
     const job = createCentralCaptureJob(approvedUrl, 'CURRENT_PAGE');
     const captureMessage = await waitForMessage(extension, 'CAPTURE_JOB');
-    expect(captureMessage).toMatchObject({ jobId: job.jobId, url: approvedUrl, captureMode: 'CURRENT_PAGE' });
+    expect(captureMessage).toMatchObject({
+      jobId: job.jobId,
+      captureRequestId: job.captureRequestId,
+      url: approvedUrl,
+      captureMode: 'CURRENT_PAGE',
+    });
+    extension.send(JSON.stringify({
+      type: 'JOB_RECEIVED',
+      jobId: job.jobId,
+      captureRequestId: job.captureRequestId,
+    }));
+    extension.send(JSON.stringify({
+      type: 'JOB_PROGRESS',
+      jobId: job.jobId,
+      captureRequestId: job.captureRequestId,
+      progress: 'Capturing page',
+      stage: 'screenshot.capture',
+      status: 'started',
+      tabId: 17,
+      elapsedMs: 1200,
+    }));
 
     extension.send(JSON.stringify({
       type: 'JOB_RESULT',
       jobId: job.jobId,
+      captureRequestId: job.captureRequestId,
       result: {
         dataUrl: 'data:image/png;base64,cG5n',
         width: 900,

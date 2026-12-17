@@ -6,6 +6,7 @@ import {
   getCentralCaptureImage,
   getCentralCaptureJob,
   getCentralCaptureStatus,
+  receiveExtensionAcknowledgement,
   receiveExtensionProgress,
   receiveExtensionResult,
   setExtensionConnection,
@@ -44,6 +45,10 @@ describe('central capture queue', () => {
     expect(second.status).toBe('PENDING');
     expect(second.queuePosition).toBe(2);
     expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      captureRequestId: first.captureRequestId,
+      jobId: first.jobId,
+    });
 
     receiveExtensionProgress(first.jobId, 'Loading approved message');
     expect(getCentralCaptureJob(first.jobId, first.ownerToken).progress).toBe('Loading approved message');
@@ -115,7 +120,14 @@ describe('central capture queue', () => {
     setExtensionConnection(undefined);
 
     expect(getCentralCaptureStatus()).toMatchObject({ chromeConnected: false, processing: false });
-    expect(getCentralCaptureJob(job.jobId, job.ownerToken).errorCode).toBe('EXTENSION_DISCONNECTED');
+    expect(getCentralCaptureJob(job.jobId, job.ownerToken).errorCode).toBe('CENTRAL_EXTENSION_DISCONNECTED');
+  });
+
+  it('reports the bridge as disconnected when a request expires before dispatch', async () => {
+    vi.useFakeTimers();
+    const job = createCentralCaptureJob(firstUrl);
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(getCentralCaptureJob(job.jobId, job.ownerToken).errorCode).toBe('CENTRAL_EXTENSION_DISCONNECTED');
   });
 
   it('times out active jobs and advances the queue without running captures concurrently', async () => {
@@ -123,13 +135,39 @@ describe('central capture queue', () => {
     const sent: Record<string, unknown>[] = [];
     setExtensionConnection((message) => sent.push(message));
     const first = createCentralCaptureJob(firstUrl);
+    await vi.advanceTimersByTimeAsync(60000);
     const second = createCentralCaptureJob(secondUrl);
 
-    await vi.advanceTimersByTimeAsync(120000);
-    expect(getCentralCaptureJob(first.jobId, first.ownerToken).errorCode).toBe('JOB_TIMEOUT');
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(getCentralCaptureJob(first.jobId, first.ownerToken).errorCode).toBe('EXTENSION_REQUEST_NOT_RECEIVED');
+    expect(getCentralCaptureJob(second.jobId, second.ownerToken).status).toBe('PROCESSING');
     const captures = sent.filter((message) => message.type === 'CAPTURE_JOB');
     expect(captures).toHaveLength(2);
     expect(captures[1]).toMatchObject({ type: 'CAPTURE_JOB', jobId: second.jobId });
+  });
+
+  it('reports the active screenshot stage on timeout and releases the next queued request', async () => {
+    vi.useFakeTimers();
+    const sent: Record<string, unknown>[] = [];
+    setExtensionConnection((message) => sent.push(message));
+    const first = createCentralCaptureJob(firstUrl);
+    receiveExtensionAcknowledgement(first.jobId, first.captureRequestId);
+    receiveExtensionProgress(first.jobId, 'Capturing page', {
+      captureRequestId: first.captureRequestId,
+      stage: 'screenshot.capture',
+      status: 'started',
+      tabId: 17,
+    });
+
+    await vi.advanceTimersByTimeAsync(60000);
+    const second = createCentralCaptureJob(secondUrl);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(getCentralCaptureJob(first.jobId, first.ownerToken).errorCode).toBe('SCREENSHOT_CAPTURE_TIMEOUT');
+    expect(getCentralCaptureJob(second.jobId, second.ownerToken).status).toBe('PROCESSING');
+    expect(sent.filter((message) => message.type === 'CAPTURE_JOB')[1]).toMatchObject({
+      jobId: second.jobId,
+      type: 'CAPTURE_JOB',
+    });
   });
 
   it('rejects an invalid screenshot result URL', () => {

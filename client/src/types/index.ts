@@ -67,6 +67,7 @@ export interface CentralCaptureStatus {
 
 export interface CentralCaptureJob {
   jobId: string;
+  captureRequestId: string;
   status: CentralCaptureJobStatus;
   queuePosition: number;
   progress: string;
