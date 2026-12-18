@@ -17,6 +17,7 @@ interface CentralCaptureJob {
   progress: string;
   stage: string;
   extensionReceived: boolean;
+  cancellationRequested: boolean;
   startedAtMs: number;
   timeoutAtMs: number;
   error?: string;
@@ -156,6 +157,93 @@ function finish(job: CentralCaptureJob, status: 'COMPLETED' | 'FAILED', error?: 
   job.expiry.unref?.();
 }
 
+function scheduleJobTimeout(job: CentralCaptureJob, timeoutMs: number) {
+  if (job.timeout) clearTimeout(job.timeout);
+
+  job.timeoutAtMs = Date.now() + timeoutMs;
+
+  job.timeout = setTimeout(() => {
+    if (job.status !== 'PENDING' && job.status !== 'PROCESSING') return;
+
+    const wasActive = activeJobId === job.id;
+
+    if (!wasActive) {
+      const index = pending.indexOf(job.id);
+      if (index >= 0) pending.splice(index, 1);
+    }
+
+    let errorCode = 'BRIDGE_REQUEST_TIMEOUT';
+    let error = 'The central Chrome capture request timed out.';
+
+    if (!wasActive) {
+      if (!extensionSender) {
+        errorCode = 'CENTRAL_EXTENSION_DISCONNECTED';
+        error = 'The central Chrome extension is disconnected; reconnect it and retry.';
+      } else {
+        errorCode = 'CAPTURE_QUEUE_TIMEOUT';
+        error = 'Capture timed out while waiting in the central capture queue.';
+      }
+    } else if (!job.extensionReceived) {
+      errorCode = 'EXTENSION_REQUEST_NOT_RECEIVED';
+      error = 'The central Chrome extension did not acknowledge the capture request.';
+    } else if (job.stage === 'page.prepare') {
+      errorCode = 'TAB_PREPARATION_TIMEOUT';
+      error = 'Page preparation timed out in the central Chrome tab.';
+    } else if (job.stage === 'debugger.attach') {
+      errorCode = 'DEBUGGER_ATTACH_FAILED';
+      error = 'Chrome DevTools could not attach to the capture tab before the deadline.';
+    } else if (job.stage === 'debugger.enable') {
+      errorCode = 'DEBUGGER_ATTACH_FAILED';
+      error = 'Chrome DevTools could not enable page capture before the deadline.';
+    } else if (job.stage === 'screenshot.metrics') {
+      errorCode = 'SCREENSHOT_CAPTURE_FAILED';
+      error = 'Chrome DevTools could not measure the page before the deadline.';
+    } else if (job.stage === 'screenshot.capture') {
+      errorCode = 'SCREENSHOT_CAPTURE_TIMEOUT';
+      error = 'Chrome did not finish capturing the screenshot before the deadline.';
+    } else if (job.stage === 'bridge.response') {
+      errorCode = 'SCREENSHOT_RESPONSE_NOT_RECEIVED';
+      error = 'The central Chrome extension did not return the screenshot result.';
+    } else if (job.stage === 'tab.navigate') {
+      errorCode = 'TAB_NAVIGATION_FAILED';
+      error = 'The central Chrome tab did not finish navigating before the deadline.';
+    } else if (job.stage === 'tab.wait') {
+      errorCode = job.captureMode === 'CURRENT_PAGE'
+        ? 'TAB_LOAD_TIMEOUT'
+        : 'TAB_NAVIGATION_FAILED';
+      error = job.captureMode === 'CURRENT_PAGE'
+        ? 'The current central Chrome page did not become ready before the deadline.'
+        : 'The website did not become ready in the central Chrome tab before the deadline.';
+    } else if (job.stage === 'tab.select') {
+      errorCode = 'TAB_SELECTION_FAILED';
+      error = 'Chrome did not finish checking its open tabs before the deadline.';
+    } else if (job.stage === 'tab.create') {
+      errorCode = 'TAB_CREATE_FAILED';
+      error = 'Chrome did not open an inactive capture tab before the deadline.';
+    }
+
+    logStage(job, job.stage, 'failed', { errorCode });
+    finish(job, 'FAILED', error, errorCode);
+
+    if (wasActive) {
+      try {
+        extensionSender?.({
+          type: 'CANCEL_JOB',
+          jobId: job.id,
+          captureRequestId: job.captureRequestId,
+        });
+      } catch {
+        // Bridge is already unavailable.
+      }
+
+      activeJobId = undefined;
+      dispatchNext();
+    }
+  }, timeoutMs);
+
+  job.timeout.unref?.();
+}
+
 function dispatchNext() {
   if (!extensionSender || activeJobId) return;
   while (pending.length) {
@@ -164,6 +252,7 @@ function dispatchNext() {
     if (!job || job.status !== 'PENDING') continue;
     activeJobId = job.id;
     job.status = 'PROCESSING';
+    scheduleJobTimeout(job, config.captureExecutionTimeoutMs);
     job.stage = 'bridge.dispatch';
     job.progress = 'Sending the website URL to the central Chrome browser.';
     job.updatedAt = new Date().toISOString();
@@ -227,80 +316,14 @@ export function createCentralCaptureJob(
     startedAtMs: Date.now(),
     timeoutAtMs: Date.now() + config.captureJobTimeoutMs,
     warnings: [],
+    cancellationRequested: false,
   };
   jobs.set(id, job);
   pending.push(id);
   logStage(job, 'api.accepted', 'started');
   logStage(job, 'api.accepted', 'completed');
   logStage(job, 'queue.wait', 'started');
-  job.timeout = setTimeout(() => {
-    if (job.status !== 'PENDING' && job.status !== 'PROCESSING') return;
-    const wasActive = activeJobId === job.id;
-    if (!wasActive) {
-      const index = pending.indexOf(job.id);
-      if (index >= 0) pending.splice(index, 1);
-    }
-    let errorCode = 'BRIDGE_REQUEST_TIMEOUT';
-    let error = 'The central Chrome capture request timed out.';
-    if (!wasActive) {
-      if (!extensionSender) {
-        errorCode = 'CENTRAL_EXTENSION_DISCONNECTED';
-        error = 'The central Chrome extension is disconnected; reconnect it and retry.';
-      } else {
-        errorCode = 'CAPTURE_QUEUE_TIMEOUT';
-        error = 'Capture timed out while waiting in the central capture queue.';
-      }
-    } else if (!job.extensionReceived) {
-      errorCode = 'EXTENSION_REQUEST_NOT_RECEIVED';
-      error = 'The central Chrome extension did not acknowledge the capture request.';
-    } else if (job.stage === 'page.prepare') {
-      errorCode = 'TAB_PREPARATION_TIMEOUT';
-      error = 'Page preparation timed out in the central Chrome tab.';
-    } else if (job.stage === 'debugger.attach') {
-      errorCode = 'DEBUGGER_ATTACH_FAILED';
-      error = 'Chrome DevTools could not attach to the capture tab before the deadline.';
-    } else if (job.stage === 'debugger.enable') {
-      errorCode = 'DEBUGGER_ATTACH_FAILED';
-      error = 'Chrome DevTools could not enable page capture before the deadline.';
-    } else if (job.stage === 'screenshot.metrics') {
-      errorCode = 'SCREENSHOT_CAPTURE_FAILED';
-      error = 'Chrome DevTools could not measure the page before the deadline.';
-    } else if (job.stage === 'screenshot.capture') {
-      errorCode = 'SCREENSHOT_CAPTURE_TIMEOUT';
-      error = 'Chrome did not finish capturing the screenshot before the deadline.';
-    } else if (job.stage === 'bridge.response') {
-      errorCode = 'SCREENSHOT_RESPONSE_NOT_RECEIVED';
-      error = 'The central Chrome extension did not return the screenshot result.';
-    } else if (job.stage === 'tab.navigate') {
-      errorCode = 'TAB_NAVIGATION_FAILED';
-      error = 'The central Chrome tab did not finish navigating before the deadline.';
-    } else if (job.stage === 'tab.wait') {
-      errorCode = job.captureMode === 'CURRENT_PAGE' ? 'TAB_LOAD_TIMEOUT' : 'TAB_NAVIGATION_FAILED';
-      error = job.captureMode === 'CURRENT_PAGE'
-        ? 'The current central Chrome page did not become ready before the deadline.'
-        : 'The website did not become ready in the central Chrome tab before the deadline.';
-    } else if (job.stage === 'tab.select') {
-      errorCode = 'TAB_SELECTION_FAILED';
-      error = 'Chrome did not finish checking its open tabs before the deadline.';
-    } else if (job.stage === 'tab.create') {
-      errorCode = 'TAB_CREATE_FAILED';
-      error = 'Chrome did not open an inactive capture tab before the deadline.';
-    }
-    logStage(job, job.stage, 'failed', { errorCode });
-    finish(job, 'FAILED', error, errorCode);
-    if (wasActive) {
-      try {
-        extensionSender?.({
-          type: 'CANCEL_JOB',
-          jobId: job.id,
-          captureRequestId: job.captureRequestId,
-        });
-      } catch { /* bridge is already unavailable */ }
-      activeJobId = undefined;
-      dispatchNext();
-    }
-  }, config.captureJobTimeoutMs);
-  job.timeout.unref?.();
+  scheduleJobTimeout(job, config.captureQueueWaitTimeoutMs);
   dispatchNext();
   return { ...publicJob(job), ownerToken };
 }
@@ -334,6 +357,7 @@ export function cancelCentralCaptureJob(id: string, ownerToken: string | undefin
     if (index >= 0) pending.splice(index, 1);
     finish(job, 'FAILED', 'Capture request was cancelled.', 'CANCELLED');
   } else if (job.status === 'PROCESSING') {
+    job.cancellationRequested = true;
     job.progress = 'Cancellation requested; waiting for Chrome to stop safely.';
     job.updatedAt = new Date().toISOString();
     try {
@@ -411,6 +435,15 @@ export function receiveExtensionResult(message: ExtensionCaptureResult) {
   if (!job || job.status !== 'PROCESSING' || activeJobId !== message.jobId) return;
   if (message.captureRequestId && message.captureRequestId !== job.captureRequestId) {
     logStage(job, 'bridge.correlation', 'failed', { errorCode: 'BRIDGE_REQUEST_MISMATCH' });
+    return;
+  }
+
+    // A cancellation request takes precedence over any late Chrome result.
+  if (job.cancellationRequested) {
+    logStage(job, 'queue.job', 'failed', { errorCode: 'CANCELLED' });
+    finish(job, 'FAILED', 'Capture request was cancelled.', 'CANCELLED');
+    activeJobId = undefined;
+    dispatchNext();
     return;
   }
 

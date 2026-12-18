@@ -254,10 +254,20 @@ export async function preparePageInDocument(options = {}) {
           element.addEventListener('click', (event) => event.preventDefault(), { once: true });
         }
 
+        const expansionStartedAt = Date.now();
         element.click();
         stats.expanded += 1;
         await wait(100);
+        const beforeAnimationWait = Date.now();
         await waitForAnimations(700);
+        console.info('[page-preparation] expansion', {
+          count: stats.expanded,
+          label: label.slice(0, 100),
+          clickAndInitialWaitMs: beforeAnimationWait - expansionStartedAt,
+          animationWaitMs: Date.now() - beforeAnimationWait,
+          totalElapsedMs: Date.now() - startedAt,
+          remainingMs: deadline - Date.now(),
+        });
       }
       if (stats.routeChanged || candidatesRemain) break;
       const currentCandidates = collectCandidates();

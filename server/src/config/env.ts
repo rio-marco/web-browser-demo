@@ -32,6 +32,8 @@ export const config = {
   extensionBridgePort: num(process.env.EXTENSION_BRIDGE_PORT, 3002),
   extensionBridgeToken: process.env.EXTENSION_BRIDGE_TOKEN || '',
   captureJobTimeoutMs: num(process.env.CAPTURE_JOB_TIMEOUT_MS, 120000),
+  captureQueueWaitTimeoutMs: num(process.env.CAPTURE_QUEUE_WAIT_TIMEOUT_MS, num(process.env.CAPTURE_JOB_TIMEOUT_MS, 120000),),
+  captureExecutionTimeoutMs: num(process.env.CAPTURE_EXECUTION_TIMEOUT_MS, num(process.env.CAPTURE_JOB_TIMEOUT_MS, 120000),),
   captureQueueMaxSize: num(process.env.CAPTURE_QUEUE_MAX_SIZE, 25),
   captureJobRetentionMs: num(process.env.CAPTURE_JOB_RETENTION_MS, 5 * 60 * 1000),
   captureMaxRetainedJobs: num(process.env.CAPTURE_MAX_RETAINED_JOBS, 100),

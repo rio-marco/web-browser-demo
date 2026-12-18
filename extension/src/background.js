@@ -434,6 +434,24 @@ async function captureCentralWebsiteJob(job, reportProgress, context = createCap
       throw Object.assign(new Error('The page URL changed during preparation. Retry to capture its current state.'), { code: 'TARGET_MISMATCH' });
     }
 
+    await runCaptureStage(context, reportProgress, {
+      stage: 'tab.activate',
+      progress: 'Activating the selected tab for screenshot capture.',
+      tabId: tab.id,
+      timeoutMs: 5000,
+      errorCode: 'TAB_ACTIVATION_FAILED',
+      errorMessage: 'Chrome could not activate the selected tab for screenshot capture.',
+      operation: async () => {
+        const activatedTab = await chrome.tabs.update(tab.id, { active: true });
+        if (!activatedTab?.active) {
+          throw Object.assign(new Error('Chrome did not activate the selected capture tab.'), {
+            code: 'TAB_ACTIVATION_FAILED',
+          });
+        }
+        return activatedTab;
+      },
+    });
+
     const screenshot = await captureWithDevTools(tab.id, prepared.width, prepared.height, context, reportProgress);
     const finalTab = await runCaptureStage(context, reportProgress, {
       stage: 'tab.inspect',
@@ -482,28 +500,32 @@ async function captureCentralWebsiteJob(job, reportProgress, context = createCap
         }
       }
     }
-    if (originalActiveTab !== undefined) {
+    if (originalActiveTab !== undefined && originalActiveTab !== tab?.id) {
       try {
-        const activeTabs = await withTimeout(
-          () => chrome.tabs.query({ active: true, lastFocusedWindow: true }),
-          Math.min(3000, context.deadline - Date.now()),
-          'ACTIVE_TAB_QUERY_FAILED',
-          'Chrome could not inspect the foreground tab after capture.',
+        await withTimeout(
+          () => chrome.tabs.update(originalActiveTab, { active: true }),
+          3000,
+          'FOREGROUND_TAB_RESTORE_FAILED',
+          'Chrome could not restore the original foreground tab.',
         );
-        const currentActiveTab = activeTabs[0]?.id;
-        if (currentActiveTab !== undefined && currentActiveTab !== originalActiveTab) {
-          console.warn('[central-capture]', {
-            captureRequestId: context.captureRequestId,
-            queueJobId: context.queueJobId,
-            stage: 'tab.focus.verify',
-            tabId: currentActiveTab,
-            elapsedMs: Date.now() - context.startedAt,
-            status: 'failed',
-            errorCode: 'FOREGROUND_TAB_CHANGED',
-          });
-        }
-      } catch {
-        // Focus inspection is diagnostic only; capture never activates or restores a tab.
+        console.info('[central-capture]', {
+          captureRequestId: context.captureRequestId,
+          queueJobId: context.queueJobId,
+          stage: 'tab.focus.restore',
+          tabId: originalActiveTab,
+          elapsedMs: Date.now() - context.startedAt,
+          status: 'completed',
+        });
+      } catch (restoreError) {
+        console.warn('[central-capture]', {
+          captureRequestId: context.captureRequestId,
+          queueJobId: context.queueJobId,
+          stage: 'tab.focus.restore',
+          tabId: originalActiveTab,
+          elapsedMs: Date.now() - context.startedAt,
+          status: 'failed',
+          errorCode: restoreError?.code || 'FOREGROUND_TAB_RESTORE_FAILED',
+        });
       }
     }
   }
@@ -1688,15 +1710,37 @@ export async function executeCentralCaptureJob(job, sendMessage) {
   }
   reportStage(context, reportProgress, 'bridge.response', 'started', 'Returning the capture result to the central server.');
   try {
-    sendMessage({
+    const resultPayload = {
       type: 'JOB_RESULT',
       jobId: job.jobId,
       captureRequestId: context.captureRequestId,
       ...response,
+    };
+
+    console.info('[central-capture] JOB_RESULT sending', {
+      captureRequestId: context.captureRequestId,
+      jobId: job.jobId,
+      hasResult: Boolean(response.result),
+      hasError: Boolean(response.error),
+      dataUrlLength: response.result?.dataUrl?.length || 0,
     });
+
+    sendMessage(resultPayload);
+
     logCaptureStage(context, 'bridge.response', 'completed');
-  } catch {
-    logCaptureStage(context, 'bridge.response', 'failed', { errorCode: 'SCREENSHOT_RESPONSE_NOT_RECEIVED' });
+  } catch (error) {
+    console.error('[central-capture] JOB_RESULT send failed', {
+      captureRequestId: context.captureRequestId,
+      jobId: job.jobId,
+      errorCode: error?.code,
+      errorMessage: error?.message,
+      readyState: error?.readyState,
+      bufferedAmount: error?.bufferedAmount,
+    });
+
+    logCaptureStage(context, 'bridge.response', 'failed', {
+      errorCode: 'SCREENSHOT_RESPONSE_NOT_RECEIVED',
+    });
   }
   cancelledJobs.delete(job.jobId);
 }
@@ -1790,9 +1834,15 @@ export function connectCentralBridge() {
       if (message.type === 'PONG') return;
       handleBridgeMessage(message, (outgoing) => {
         if (socket.readyState !== WebSocket.OPEN) {
-          throw Object.assign(new Error('The central bridge is not open.'), { code: 'BRIDGE_NOT_OPEN' });
+          throw Object.assign(new Error('The central bridge is not open.'), { code: 'BRIDGE_NOT_OPEN', readyState: socket.readyState, bufferedAmount: socket.bufferedAmount, });
         }
-        socket.send(JSON.stringify(outgoing));
+        try {
+          socket.send(JSON.stringify(outgoing));
+        } catch (error) {
+          error.readyState = socket.readyState;
+          error.bufferedAmount = socket.bufferedAmount;
+          throw error;
+        }
       });
     });
     socket.addEventListener('close', () => {
