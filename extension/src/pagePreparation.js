@@ -31,7 +31,7 @@ export async function preparePageInDocument(options = {}) {
   const collectCandidates = () => new Set([
     ...document.querySelectorAll('details:not([open])'),
     ...document.querySelectorAll(
-      'button, [role="button"], [aria-expanded="false"], [data-bs-toggle="collapse"], [data-toggle="collapse"], a[aria-expanded="false"], a[data-bs-toggle="collapse"], a[data-toggle="collapse"]',
+      'button, [role="button"], [aria-expanded="false"], [data-bs-toggle="collapse"], [data-toggle="collapse"], a[aria-expanded="false"], a[data-bs-toggle="collapse"], a[data-toggle="collapse"], button[class*="toggle"], [role="button"][class*="toggle"], button[data-test*="toggle"], [role="button"][data-test*="toggle"], button[data-testid*="toggle"], [role="button"][data-testid*="toggle"]',
     ),
   ]);
   const candidates = collectCandidates();
@@ -51,14 +51,48 @@ export async function preparePageInDocument(options = {}) {
     const rect = element.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   };
+  const hasSemanticDisclosureMarker = (element) => {
+    const marker = [
+      typeof element.className === 'string' ? element.className : '',
+      element.getAttribute('data-test') || '',
+      element.getAttribute('data-testid') || '',
+    ].join(' ');
+    return /(?:section|accordion|collapse|expand)[-_]?(?:toggle|trigger)/i.test(marker);
+  };
+
+  const hasSemanticSectionContainer = (element) => {
+    let ancestor = element.parentElement;
+    let depth = 0;
+
+    while (ancestor && depth < 3) {
+      const marker = [
+        ancestor.getAttribute('data-test') || '',
+        ancestor.getAttribute('data-testid') || '',
+        typeof ancestor.className === 'string' ? ancestor.className : '',
+      ].join(' ');
+
+      if (/(?:^|[-_\s])section(?:$|[-_\s])/i.test(marker)) return true;
+
+      ancestor = ancestor.parentElement;
+      depth += 1;
+    }
+
+    return false;
+  };
+
   const getControlledTargets = (element) => {
     const targets = [];
     const ids = (element.getAttribute('aria-controls') || '').split(/\s+/).filter(Boolean);
+
     for (const id of ids) {
       const target = document.getElementById(id);
       if (target) targets.push(target);
     }
-    for (const selector of [element.getAttribute('data-bs-target'), element.getAttribute('data-target')]) {
+
+    for (const selector of [
+      element.getAttribute('data-bs-target'),
+      element.getAttribute('data-target'),
+    ]) {
       if (!selector) continue;
       try {
         targets.push(...document.querySelectorAll(selector));
@@ -66,6 +100,32 @@ export async function preparePageInDocument(options = {}) {
         continue;
       }
     }
+
+    const href = element.getAttribute('href');
+    if (href && href.startsWith('#') && href.length > 1) {
+      try {
+        const id = decodeURIComponent(href.slice(1));
+        const target = document.getElementById(id);
+        if (target) targets.push(target);
+      } catch {
+        // Ignore malformed URL fragments.
+      }
+    }
+
+    // Infer adjacent panels only for explicitly semantic disclosure controls.
+    if (hasSemanticDisclosureMarker(element)) {
+      for (const adjacent of [
+        element.nextElementSibling,
+        element.parentElement?.nextElementSibling,
+      ]) {
+        if (!adjacent || adjacent.matches(
+          'button, a, input, textarea, select, [role="button"]'
+        )) continue;
+
+        targets.push(adjacent);
+      }
+    }
+
     return [...new Set(targets)];
   };
   const isCollapsedTarget = (target) => {
@@ -79,6 +139,8 @@ export async function preparePageInDocument(options = {}) {
       || target.dataset.bsState === 'collapsed'
       || (classes.contains('collapse') && !classes.contains('show'))
       || classes.contains('is-collapsed')
+      || classes.contains('collapsed')
+      || classes.contains('is-hidden')
       || style.display === 'none'
       || style.visibility === 'hidden');
   };
@@ -129,15 +191,26 @@ export async function preparePageInDocument(options = {}) {
           stats.expanded += 1;
           continue;
         }
-        if (element.tagName === 'SUMMARY' || element.tagName === 'A') {
+        if (element.tagName === 'SUMMARY') {
           stats.skippedUnsupported += 1;
           continue;
         }
-        if (!(element.tagName === 'BUTTON' || element.getAttribute('role') === 'button')) {
+
+        const isAnchor = element.tagName === 'A';
+        const isButton = element.tagName === 'BUTTON'
+          || element.getAttribute('role') === 'button';
+
+        if (!isAnchor && !isButton) {
           stats.skippedUnsupported += 1;
           continue;
         }
-        if (element.closest('form, input, textarea, select, [contenteditable="true"], a, [role="link"], [data-navigate], [data-router-link]')
+
+        const targets = getControlledTargets(element);
+        const bootstrapCollapse = element.getAttribute('data-bs-toggle') === 'collapse'
+          || element.getAttribute('data-toggle') === 'collapse';
+        const hasCollapsedTarget = targets.some(isCollapsedTarget);
+
+        if (element.closest('form, input, textarea, select, [contenteditable="true"], [data-navigate], [data-router-link]')
           || element.disabled
           || element.hasAttribute('aria-haspopup')
           || element.getAttribute('role') === 'tab'
@@ -146,18 +219,41 @@ export async function preparePageInDocument(options = {}) {
           continue;
         }
 
-        const targets = getControlledTargets(element);
-        const bootstrapCollapse = element.getAttribute('data-bs-toggle') === 'collapse'
-          || element.getAttribute('data-toggle') === 'collapse';
+        if (isAnchor) {
+          const href = element.getAttribute('href') || '';
+          const isLocalFragment = href.startsWith('#') && href.length > 1;
+          const hasNavigationBehavior = element.hasAttribute('target')
+            || element.hasAttribute('download')
+            || element.getAttribute('role') === 'link';
+
+          if (!bootstrapCollapse || !isLocalFragment || hasNavigationBehavior || !hasCollapsedTarget) {
+            stats.skippedUnsupported += 1;
+            continue;
+          }
+        }
+
         const explicitDisclosure = element.getAttribute('aria-expanded') === 'false'
-          && targets.some(isCollapsedTarget);
-        const controlledDisclosure = targets.some(isCollapsedTarget)
+          && hasCollapsedTarget;
+        const controlledDisclosure = hasCollapsedTarget
           && (element.hasAttribute('aria-controls') || bootstrapCollapse);
+        const semanticDisclosure = hasSemanticDisclosureMarker(element)
+          && (hasCollapsedTarget || hasSemanticSectionContainer(element));
         const labeledDisclosure = disclosureLabel.test(label);
-        if (!(explicitDisclosure || controlledDisclosure || (labeledDisclosure && !bootstrapCollapse))) {
+
+        if (isAnchor
+          ? !(bootstrapCollapse && hasCollapsedTarget)
+          : !(explicitDisclosure || controlledDisclosure || semanticDisclosure
+            || (labeledDisclosure && !bootstrapCollapse))) {
           stats.skippedUnsupported += 1;
           continue;
         }
+
+        // Preserve the page's click handlers while preventing an anchor's
+        // default hash navigation if its collapse handler does not intercept it.
+        if (isAnchor) {
+          element.addEventListener('click', (event) => event.preventDefault(), { once: true });
+        }
+
         element.click();
         stats.expanded += 1;
         await wait(100);

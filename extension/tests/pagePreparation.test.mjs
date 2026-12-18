@@ -98,6 +98,172 @@ describe('generic page preparation', () => {
     dom.window.close();
   });
 
+  it('expands a semantic section toggle when its adjacent panel is collapsed', async () => {
+    const { dom, run } = createPage(
+      '<div class="section-heading"><button class="section-toggle" data-test="activity-section-toggle" type="button"></button></div><div id="section-panel" class="collapsed" hidden>Hidden content</div>',
+    );
+    const button = dom.window.document.querySelector('button.section-toggle');
+    const panel = dom.window.document.querySelector('#section-panel');
+    let clicks = 0;
+
+    button.addEventListener('click', () => {
+      clicks += 1;
+      panel.hidden = false;
+      panel.classList.remove('collapsed');
+    });
+
+    const result = await run();
+
+    assert.equal(clicks, 1);
+    assert.equal(panel.hidden, false);
+    assert.equal(result.stats.expanded, 1);
+    dom.window.close();
+  });
+
+  it('clicks a semantic section toggle inside a marked section container without an adjacent panel', async () => {
+    const { dom, run } = createPage(
+      '<div data-test="activity-job-section"><div class="section-heading"><div>Bid range</div><button class="section-toggle" data-test="activity-section-toggle" type="button"></button></div><!----></div>',
+    );
+    const button = dom.window.document.querySelector('button.section-toggle');
+    let clicks = 0;
+
+    button.addEventListener('click', () => {
+      clicks += 1;
+      button.setAttribute('aria-expanded', 'true');
+    });
+
+    const result = await run();
+
+    assert.equal(clicks, 1);
+    assert.equal(button.getAttribute('aria-expanded'), 'true');
+    assert.equal(result.stats.expanded, 1);
+    dom.window.close();
+  });
+
+  it('does not click a semantic toggle outside a marked section container without a collapsed panel', async () => {
+    const { dom, run } = createPage(
+      '<div><button class="section-toggle" data-test="activity-section-toggle" type="button"></button></div>',
+    );
+    let clicks = 0;
+    dom.window.document.querySelector('button').addEventListener('click', () => {
+      clicks += 1;
+    });
+
+    const result = await run();
+
+    assert.equal(clicks, 0);
+    assert.equal(result.stats.expanded, 0);
+    dom.window.close();
+  });
+
+  it('does not click semantic toggles without a verifiably collapsed adjacent panel', async () => {
+    const { dom, run } = createPage(
+      '<button class="section-toggle" data-test="activity-section-toggle" type="button"></button><div class="section-content">Already visible</div>',
+    );
+    let clicks = 0;
+    dom.window.document.querySelector('button').addEventListener('click', () => {
+      clicks += 1;
+    });
+
+    const result = await run();
+
+    assert.equal(clicks, 0);
+    assert.equal(result.stats.expanded, 0);
+    dom.window.close();
+  });
+
+  it('does not click unrelated menu-toggle buttons', async () => {
+    const { dom, run } = createPage(
+      '<button class="menu-toggle" type="button">Open menu</button><div hidden>Menu content</div>',
+    );
+    let clicks = 0;
+    dom.window.document.querySelector('button').addEventListener('click', () => {
+      clicks += 1;
+    });
+
+    const result = await run();
+
+    assert.equal(clicks, 0);
+    assert.equal(result.stats.expanded, 0);
+    dom.window.close();
+  });
+
+  it('expands Bootstrap 3/4 anchor collapse triggers using href fragments', async () => {
+    const { dom, run } = createPage(
+      '<a href="#panel" data-toggle="collapse" aria-expanded="false">Section</a><div id="panel" class="collapse">Panel</div>',
+    );
+    const anchor = dom.window.document.querySelector('a');
+    const panel = dom.window.document.querySelector('#panel');
+    let clicks = 0;
+
+    anchor.addEventListener('click', () => {
+      clicks += 1;
+      panel.classList.add('show');
+    });
+
+    const originalUrl = dom.window.location.href;
+    const result = await run();
+
+    assert.equal(clicks, 1);
+    assert.equal(panel.classList.contains('show'), true);
+    assert.equal(dom.window.location.href, originalUrl);
+    assert.equal(result.stats.expanded, 1);
+    dom.window.close();
+  });
+
+  it('expands Bootstrap 5 anchor collapse triggers using href fragments', async () => {
+    const { dom, run } = createPage(
+      '<a href="#panel" data-bs-toggle="collapse" aria-expanded="false">Section</a><div id="panel" class="collapse">Panel</div>',
+    );
+    const anchor = dom.window.document.querySelector('a');
+    const panel = dom.window.document.querySelector('#panel');
+
+    anchor.addEventListener('click', () => panel.classList.add('show'));
+
+    const result = await run();
+
+    assert.equal(panel.classList.contains('show'), true);
+    assert.equal(dom.window.location.href, 'https://example.com/');
+    assert.equal(result.stats.expanded, 1);
+    dom.window.close();
+  });
+
+  it('does not click Bootstrap anchors with missing or invalid collapse targets', async () => {
+    const { dom, run } = createPage(
+      '<a href="#missing" data-bs-toggle="collapse">Missing</a><a href="#%E0%A4%A" data-toggle="collapse">Invalid</a>',
+    );
+    let clicks = 0;
+
+    dom.window.document.querySelectorAll('a').forEach((anchor) => {
+      anchor.addEventListener('click', () => { clicks += 1; });
+    });
+
+    const result = await run();
+
+    assert.equal(clicks, 0);
+    assert.equal(result.stats.expanded, 0);
+    dom.window.close();
+  });
+
+  it('never clicks external navigation anchors even when marked as collapse triggers', async () => {
+    const { dom, run } = createPage(
+      '<a href="https://other.example.com/page" data-toggle="collapse">External</a>',
+    );
+    let clicks = 0;
+
+    dom.window.document.querySelector('a').addEventListener('click', () => {
+      clicks += 1;
+    });
+
+    const originalUrl = dom.window.location.href;
+    const result = await run();
+
+    assert.equal(clicks, 0);
+    assert.equal(dom.window.location.href, originalUrl);
+    assert.equal(result.stats.expanded, 0);
+    dom.window.close();
+  });
+
   it('handles clearly labeled Read More controls without expanding arbitrary buttons', async () => {
     const { dom, run } = createPage('<button>Read more</button><button>Options</button>');
     let readMoreClicks = 0;
